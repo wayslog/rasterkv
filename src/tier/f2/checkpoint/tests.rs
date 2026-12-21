@@ -1316,6 +1316,7 @@ fn concurrent_f2_routed_rmw_and_checkpoint_across_4096_and_8191() {
 struct InMemF2Device {
     data: Mutex<Vec<u8>>,
     on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    async_read_delay: Mutex<Option<Duration>>,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync_on: AtomicU64,
@@ -1327,6 +1328,7 @@ impl InMemF2Device {
         Self {
             data: Mutex::new(Vec::new()),
             on_read: Mutex::new(None),
+            async_read_delay: Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync_on: AtomicU64::new(0),
@@ -1377,7 +1379,15 @@ impl crate::device::Device for InMemF2Device {
             out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
         }
         drop(buf);
-        done(Ok(out));
+        let delay = *self.async_read_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                done(Ok(out));
+            });
+        } else {
+            done(Ok(out));
+        }
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -2716,4 +2726,30 @@ fn idle_tier_polls_preserve_refresh_callbacks_and_deferred_reclamation() {
     assert!(session.complete_pending(false));
     assert_eq!(observed.load(Ordering::Relaxed), 2);
     assert!(!session.hot().is_epoch_protected());
+    #[cfg(feature = "stats")]
+    store.disable_stats_collection();
+    assert!(session.hot().idle_while_parked());
+    assert!(session.complete_pending(false));
+    drop(session);
+    drop(store);
+
+    let mut cfg = fixture.config.clone();
+    cfg.root.clear();
+    cfg.cold_index_buckets = 2048;
+    let hot = Arc::new(InMemF2Device::new());
+    let index = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let store = Store::open_with_devices(cfg, hot, index, data.clone()).unwrap();
+    seed_hot_log(&store);
+    let until = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+    #[cfg(feature = "stats")]
+    store.disable_stats_collection();
+    *data.async_read_delay.lock().unwrap() = Some(Duration::from_millis(2));
+    let mut reader = store.start_session();
+    let mut read = Get::new(1);
+    assert_eq!(reader.read(&mut read, 1), Status::Pending);
+    assert!(reader.hot().idle_while_parked());
+    assert!(reader.complete_pending(true));
+    assert_eq!(read.done.take(), Some((Status::Ok, 1)));
 }

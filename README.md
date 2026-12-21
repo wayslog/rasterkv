@@ -1,5 +1,14 @@
 # RasterKV
 
+[![Crates.io](https://img.shields.io/crates/v/rasterkv.svg)](https://crates.io/crates/rasterkv)
+[![docs.rs](https://img.shields.io/docsrs/rasterkv)](https://docs.rs/rasterkv)
+[![CI](https://img.shields.io/github/actions/workflow/status/wayslog/rasterkv/ci.yml?branch=main&label=CI)](https://github.com/wayslog/rasterkv/actions/workflows/ci.yml)
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/wayslog/rasterkv/badges/coverage.json)](https://github.com/wayslog/rasterkv/actions/workflows/coverage.yml)
+[![Sanitizers](https://img.shields.io/github/actions/workflow/status/wayslog/rasterkv/sanitizers.yml?branch=main&label=sanitizers)](https://github.com/wayslog/rasterkv/actions/workflows/sanitizers.yml)
+[![Nightly Fuzz](https://img.shields.io/github/actions/workflow/status/wayslog/rasterkv/fuzz-nightly.yml?branch=main&label=fuzz)](https://github.com/wayslog/rasterkv/actions/workflows/fuzz-nightly.yml)
+[![MSRV](https://img.shields.io/crates/msrv/rasterkv.svg)](https://github.com/wayslog/rasterkv/blob/main/rust-toolchain.toml)
+[![License: MIT](https://img.shields.io/crates/l/rasterkv.svg)](https://github.com/wayslog/rasterkv/blob/main/LICENSE)
+
 RasterKV implements the FASTER single-store contract in Rust with inline fixed-size and variable-size records, session-level epoch protection, Pending operations, CPR fold-over checkpoints, recovery, compaction, index growth, and an optional read cache. F2 adds a hot store, a cold data log, and a disk-backed cold index. In-place concurrency belongs to the value type. The C++ reference is commit `321d872eabda6a0345c8bd76419f89723ed864ae`.
 
 ## Quick start
@@ -31,7 +40,7 @@ Install the optional checkpoint inspector with `cargo install rasterkv --locked 
 
 ## Building from source
 
-The repository pins Rust **1.98.1** in `rust-toolchain.toml` and CI. CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, opt-in `--features stats` telemetry (with `serde::Serialize`, `LatencyHistogram`, and `MaintenanceStats`), opt-in `--features tracing` structured cold-path events (target `rasterkv`), Miri safety verification, and ThreadSanitizer concurrency checks. C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
+The repository pins Rust **1.98.1** in `rust-toolchain.toml` and CI. CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, opt-in `--features stats` telemetry (with `serde::Serialize`, `LatencyHistogram`, and `MaintenanceStats`), opt-in `--features tracing` structured cold-path events (target `rasterkv`), Miri safety verification, ThreadSanitizer concurrency checks, and `>= 95%` LLVM code coverage gates. C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
 
 Zero-`unsafe` inline variable-length records are provided via `SpanByteKey`, `SpanByte`, `AtomicSpanByte`, and `BytesRead`/`BytesUpsert`/`BytesRmw`/`BytesDelete`. Sessions provide runtime-agnostic `complete_pending_wait` and `complete_pending_future` adapters, and offline checkpoint verification is provided via `raster-inspect [--json] <path>`.
 
@@ -94,6 +103,7 @@ A session protects log memory until its next `refresh`. Call `refresh` periodica
 - [Review fixes and renewed acceptance](https://github.com/wayslog/raster/blob/main/docs/07-审查修复与重新验收.md)
 - [Benchmark pairs and results](https://github.com/wayslog/raster/blob/main/tools/performance/README.md)
 - [Production operations and troubleshooting runbook](https://github.com/wayslog/raster/blob/main/docs/12-生产运维与排障手册.md)
+- [Test coverage and fault-propagation matrix](https://github.com/wayslog/raster/blob/main/docs/13-测试覆盖率.md)
 - [Document index](https://github.com/wayslog/raster/blob/main/docs/README.md)
 
 ## F2
