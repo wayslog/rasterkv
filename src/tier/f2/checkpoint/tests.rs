@@ -1313,10 +1313,13 @@ fn concurrent_f2_routed_rmw_and_checkpoint_across_4096_and_8191() {
     }
 }
 
+type DeferredReadCompletion = Box<dyn FnOnce() + Send>;
+type DeferredReadHook = Box<dyn FnOnce(DeferredReadCompletion) + Send>;
+
 struct InMemF2Device {
     data: Mutex<Vec<u8>>,
     on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    async_read_delay: Mutex<Option<Duration>>,
+    defer_read: Mutex<Option<DeferredReadHook>>,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync_on: AtomicU64,
@@ -1328,7 +1331,7 @@ impl InMemF2Device {
         Self {
             data: Mutex::new(Vec::new()),
             on_read: Mutex::new(None),
-            async_read_delay: Mutex::new(None),
+            defer_read: Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync_on: AtomicU64::new(0),
@@ -1379,12 +1382,9 @@ impl crate::device::Device for InMemF2Device {
             out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
         }
         drop(buf);
-        let delay = *self.async_read_delay.lock().unwrap();
-        if let Some(delay) = delay {
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                done(Ok(out));
-            });
+        let defer_read = self.defer_read.lock().unwrap().take();
+        if let Some(defer) = defer_read {
+            defer(Box::new(move || done(Ok(out))));
         } else {
             done(Ok(out));
         }
@@ -2745,11 +2745,29 @@ fn idle_tier_polls_preserve_refresh_callbacks_and_deferred_reclamation() {
     assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
     #[cfg(feature = "stats")]
     store.disable_stats_collection();
-    *data.async_read_delay.lock().unwrap() = Some(Duration::from_millis(2));
     let mut reader = store.start_session();
+    let notifier = reader.notifier.clone();
+    let notifier_at_issue = notifier.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    *data.defer_read.lock().unwrap() = Some(Box::new(move |complete| {
+        tx.send((notifier_at_issue.wait_count(), complete)).unwrap();
+    }));
+    let releaser = std::thread::spawn(move || {
+        let (waits_at_issue, complete) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while notifier.wait_count() == waits_at_issue {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for F2Session::complete_pending to park on PendingNotifier"
+            );
+            std::thread::yield_now();
+        }
+        complete();
+    });
     let mut read = Get::new(1);
     assert_eq!(reader.read(&mut read, 1), Status::Pending);
     assert!(reader.hot().idle_while_parked());
     assert!(reader.complete_pending(true));
+    releaser.join().unwrap();
     assert_eq!(read.done.take(), Some((Status::Ok, 1)));
 }
