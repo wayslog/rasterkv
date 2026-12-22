@@ -1,0 +1,207 @@
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_LLVM_COV_VERSION: '0.6.23'
+  UPSTREAM_FASTER_COMMIT: '321d872eabda6a0345c8bd76419f89723ed864ae'
+
+jobs:
+  coverage:
+    name: Coverage (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Install C++ FASTER system dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ libaio-dev uuid-dev libtbb-dev
+
+      - name: Cache pinned upstream microsoft/FASTER
+        id: faster-cache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/upstream-faster
+          key: upstream-faster-${{ env.UPSTREAM_FASTER_COMMIT }}
+
+      - name: Check out pinned upstream microsoft/FASTER
+        if: steps.faster-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          rm -rf /tmp/upstream-faster
+          git init /tmp/upstream-faster
+          git -C /tmp/upstream-faster remote add origin https://github.com/microsoft/FASTER.git
+          git -C /tmp/upstream-faster fetch --depth 1 origin "${UPSTREAM_FASTER_COMMIT}"
+          git -C /tmp/upstream-faster checkout FETCH_HEAD
+
+      - name: Install pinned toolchain with llvm-tools
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache cargo-llvm-cov binary
+        id: llvm-cov-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-llvm-cov-${{ env.CARGO_LLVM_COV_VERSION }}
+
+      - name: Install cargo-llvm-cov
+        if: steps.llvm-cov-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo install cargo-llvm-cov --version "${CARGO_LLVM_COV_VERSION}" --locked
+
+      - name: Run coverage suite and enforce >=95% thresholds
+        shell: bash
+        env:
+          FASTER_CPP_REQUIRED: '1'
+          FASTER_CPP_ROOT: /tmp/upstream-faster
+        run: |
+          set -euo pipefail
+          mkdir -p target/coverage-report
+          COV_TARGET_DIR="$(mktemp -d "$PWD/target/llvm-cov.XXXXXX")"
+          trap 'rm -rf "$COV_TARGET_DIR"' EXIT
+          export CARGO_LLVM_COV_TARGET_DIR="$COV_TARGET_DIR"
+
+          cargo llvm-cov --locked --all-features --no-report -- --test-threads=1
+          cargo llvm-cov report --summary-only | tee target/coverage-report/summary.txt
+          cargo llvm-cov report --fail-under-lines 95 --fail-under-regions 95 --fail-under-functions 95
+          cargo llvm-cov report --lcov --output-path target/coverage-report/coverage.lcov
+          cargo llvm-cov report --json --summary-only --output-path target/coverage-report/summary.json
+          python3 tools/check_coverage.py target/coverage-report/coverage.lcov | tee target/coverage-report/check_coverage.txt
+
+      - name: Generate badge JSON and job summary
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          report_dir = Path("target/coverage-report")
+          summary = json.loads((report_dir / "summary.json").read_text(encoding="utf-8"))
+          totals = summary["data"][0]["totals"]
+
+          lines = totals["lines"]
+          regions = totals["regions"]
+          functions = totals["functions"]
+
+          line_pct = float(lines["percent"])
+          region_pct = float(regions["percent"])
+          func_pct = float(functions["percent"])
+
+          check_lines = (report_dir / "check_coverage.txt").read_text(encoding="utf-8").strip().splitlines()
+          prod_match = re.search(r"Production lines:\s*(\d+)/(\d+)\s*\(([0-9.]+)%\)", "\n".join(check_lines))
+          prod_cov, prod_tot, prod_pct = (
+              (int(prod_match.group(1)), int(prod_match.group(2)), float(prod_match.group(3)))
+              if prod_match
+              else (0, 0, 0.0)
+          )
+
+          if line_pct >= 95.0:
+              color = "brightgreen"
+          elif line_pct >= 90.0:
+              color = "green"
+          elif line_pct >= 80.0:
+              color = "yellowgreen"
+          elif line_pct >= 70.0:
+              color = "yellow"
+          else:
+              color = "red"
+
+          badge = {
+              "schemaVersion": 1,
+              "label": "coverage",
+              "message": f"{line_pct:.1f}%",
+              "color": color,
+              "cacheSeconds": 300,
+          }
+          (report_dir / "coverage.json").write_text(json.dumps(badge, indent=2) + "\n", encoding="utf-8")
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              md = [
+                  "### Code Coverage Summary (`--all-features` + C++ Interop)",
+                  "",
+                  "| Metric | Covered / Total | Coverage | Threshold |",
+                  "| :--- | ---: | ---: | ---: |",
+                  f"| **Whole-crate Lines** | `{lines['covered']} / {lines['count']}` | `{line_pct:.2f}%` | `>= 95.00%` |",
+                  f"| **Whole-crate Regions** | `{regions['covered']} / {regions['count']}` | `{region_pct:.2f}%` | `>= 95.00%` |",
+                  f"| **Whole-crate Functions** | `{functions['covered']} / {functions['count']}` | `{func_pct:.2f}%` | `>= 95.00%` |",
+                  f"| **Production Lines** | `{prod_cov} / {prod_tot}` | `{prod_pct:.2f}%` | `>= 95.00%` |",
+                  "",
+                  "#### Entry & Core Operation Verification (`tools/check_coverage.py`)",
+                  "",
+                  "```text",
+                  *check_lines,
+                  "```",
+                  "",
+              ]
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(md))
+          PY
+
+      - name: Upload coverage report artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: target/coverage-report
+          retention-days: 30
+
+  publish-badge:
+    name: Update Coverage Badge
+    needs: coverage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Download coverage report artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage-report
+          path: /tmp/coverage-report
+
+      - name: Publish Shields.io endpoint JSON to badges branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_TREE="$(mktemp -d)"
+          git worktree add --detach "$WORK_TREE"
+          (
+            cd "$WORK_TREE"
+            git checkout --orphan badges
+            git rm -rf --ignore-unmatch .
+            cp /tmp/coverage-report/coverage.json ./coverage.json
+            cp /tmp/coverage-report/summary.json ./summary.json
+            cp /tmp/coverage-report/check_coverage.txt ./check_coverage.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add coverage.json summary.json check_coverage.txt
+            git commit -m "chore(coverage): update coverage badge for ${GITHUB_SHA:0:7}"
+            git push --force origin HEAD:refs/heads/badges
+          )

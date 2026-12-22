@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 struct NotifyState {
     seq: u64,
     waiters: usize,
+    waits: u64,
     waker: Option<Waker>,
 }
 
@@ -85,6 +86,7 @@ impl PendingNotifier {
             return;
         }
         guard.waiters += 1;
+        guard.waits = guard.waits.wrapping_add(1);
         let mut guard = match timeout {
             Some(dur) => {
                 self.cvar
@@ -98,6 +100,14 @@ impl PendingNotifier {
                 .unwrap_or_else(PoisonError::into_inner),
         };
         guard.waiters -= 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waits
     }
 }
 

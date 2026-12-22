@@ -1313,9 +1313,13 @@ fn concurrent_f2_routed_rmw_and_checkpoint_across_4096_and_8191() {
     }
 }
 
+type DeferredReadCompletion = Box<dyn FnOnce() + Send>;
+type DeferredReadHook = Box<dyn FnOnce(DeferredReadCompletion) + Send>;
+
 struct InMemF2Device {
     data: Mutex<Vec<u8>>,
     on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    defer_read: Mutex<Option<DeferredReadHook>>,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync_on: AtomicU64,
@@ -1327,6 +1331,7 @@ impl InMemF2Device {
         Self {
             data: Mutex::new(Vec::new()),
             on_read: Mutex::new(None),
+            defer_read: Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync_on: AtomicU64::new(0),
@@ -1377,7 +1382,12 @@ impl crate::device::Device for InMemF2Device {
             out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
         }
         drop(buf);
-        done(Ok(out));
+        let defer_read = self.defer_read.lock().unwrap().take();
+        if let Some(defer) = defer_read {
+            defer(Box::new(move || done(Ok(out))));
+        } else {
+            done(Ok(out));
+        }
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -2716,4 +2726,48 @@ fn idle_tier_polls_preserve_refresh_callbacks_and_deferred_reclamation() {
     assert!(session.complete_pending(false));
     assert_eq!(observed.load(Ordering::Relaxed), 2);
     assert!(!session.hot().is_epoch_protected());
+    #[cfg(feature = "stats")]
+    store.disable_stats_collection();
+    assert!(session.hot().idle_while_parked());
+    assert!(session.complete_pending(false));
+    drop(session);
+    drop(store);
+
+    let mut cfg = fixture.config.clone();
+    cfg.root.clear();
+    cfg.cold_index_buckets = 2048;
+    let hot = Arc::new(InMemF2Device::new());
+    let index = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let store = Store::open_with_devices(cfg, hot, index, data.clone()).unwrap();
+    seed_hot_log(&store);
+    let until = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+    #[cfg(feature = "stats")]
+    store.disable_stats_collection();
+    let mut reader = store.start_session();
+    let notifier = reader.notifier.clone();
+    let notifier_at_issue = notifier.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    *data.defer_read.lock().unwrap() = Some(Box::new(move |complete| {
+        tx.send((notifier_at_issue.wait_count(), complete)).unwrap();
+    }));
+    let releaser = std::thread::spawn(move || {
+        let (waits_at_issue, complete) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while notifier.wait_count() == waits_at_issue {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for F2Session::complete_pending to park on PendingNotifier"
+            );
+            std::thread::yield_now();
+        }
+        complete();
+    });
+    let mut read = Get::new(1);
+    assert_eq!(reader.read(&mut read, 1), Status::Pending);
+    assert!(reader.hot().idle_while_parked());
+    assert!(reader.complete_pending(true));
+    releaser.join().unwrap();
+    assert_eq!(read.done.take(), Some((Status::Ok, 1)));
 }
