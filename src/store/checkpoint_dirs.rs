@@ -4,7 +4,9 @@
 //! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.<part>.dat ...}
 //! <root>/cpr-checkpoints/<token>/{info.dat, <session-guid>.dat ...}
 //! ```
+use crate::codec::{IndexMetadata, LogMetadata};
 use crate::device::segment_cache::{parent_dir, sync_dir};
+use crate::types::address::Address;
 use crate::types::guid::Guid;
 use std::fs;
 use std::io;
@@ -139,5 +141,101 @@ impl CheckpointDirs {
             }
         }
         Ok(())
+    }
+
+    fn list_token_dirs(dir: &Path) -> Vec<(Guid, PathBuf)> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(token) = Guid::parse(name) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(&token.to_string()) {
+                out.push((token, entry.path()));
+            }
+        }
+        out
+    }
+
+    /// Scans `index-checkpoints` and `cpr-checkpoints` for existing committed
+    /// checkpoints, returning:
+    /// 1. `latest_committed_begin`: the `log_begin_address` of the highest-ranked
+    ///    recoverable `(IndexMetadata, LogMetadata)` pair on disk, used to guard
+    ///    against premature physical HLog segment deletion before a newer
+    ///    checkpoint commits.
+    /// 2. `latest_index`: `(version, log_begin_address)` of the most advanced
+    ///    valid `IndexMetadata`, used to pair a subsequent `checkpoint_hybrid_log`.
+    pub(crate) fn scan_committed_checkpoints(&self) -> (Option<Address>, Option<(u32, Address)>) {
+        type CheckpointRank = (Address, Address, u32);
+        let mut index_metas = Vec::new();
+        let mut latest_index: Option<(CheckpointRank, (u32, Address))> = None;
+        for (tok, dir) in Self::list_token_dirs(&self.root.join("index-checkpoints")) {
+            let Ok(meta) = IndexMetadata::read(&dir) else {
+                continue;
+            };
+            if meta.log_begin_address > meta.checkpoint_start_address {
+                continue;
+            }
+            let rank = (
+                meta.checkpoint_start_address,
+                meta.log_begin_address,
+                meta.version,
+            );
+            if latest_index.is_none_or(|(best, _)| rank > best) {
+                latest_index = Some((rank, (meta.version, meta.log_begin_address)));
+            }
+            index_metas.push((tok, meta));
+        }
+
+        let mut best_pair: Option<((Address, Address, u32), Address)> = None;
+        for (tok, log_dir) in Self::list_token_dirs(&self.root.join("cpr-checkpoints")) {
+            let Ok(log) = LogMetadata::read(&log_dir) else {
+                continue;
+            };
+            if !log.session_serials(&log_dir).all(|res| res.is_ok()) {
+                continue;
+            }
+            let paired_idx = index_metas
+                .iter()
+                .find(|(idx_tok, idx)| {
+                    *idx_tok == tok
+                        && idx.version == log.version
+                        && idx.checkpoint_start_address <= log.final_address
+                })
+                .map(|(_, idx)| idx)
+                .or_else(|| {
+                    index_metas
+                        .iter()
+                        .filter(|(_, idx)| {
+                            idx.version == log.version
+                                && idx.checkpoint_start_address <= log.final_address
+                        })
+                        .max_by_key(|(_, idx)| {
+                            (idx.checkpoint_start_address, idx.log_begin_address)
+                        })
+                        .map(|(_, idx)| idx)
+                });
+            let Some(idx) = paired_idx else {
+                continue;
+            };
+            let rank = (log.final_address, idx.log_begin_address, log.version);
+            if best_pair.is_none_or(|(best, _)| rank > best) {
+                best_pair = Some((rank, idx.log_begin_address));
+            }
+        }
+
+        (
+            best_pair.map(|(_, begin)| begin),
+            latest_index.map(|(_, info)| info),
+        )
     }
 }

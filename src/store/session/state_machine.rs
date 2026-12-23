@@ -39,15 +39,22 @@ impl<K: Key, V: Value> Session<'_, K, V> {
         self.serial = serial;
     }
 
-    /// Refreshes until this session advances to the next version without
-    /// altering `self.serial` (used for asynchronous pending shift recovery).
+    /// Advances this session to `v + 1` on an asynchronous pending shift.
+    /// If no newer operation has advanced `self.serial` past `op_serial`,
+    /// temporarily restores `previous` so `Phase::InProgress` latches the
+    /// last `v`-era serial into `self.checkpoint_serial` rather than the
+    /// shifted `v + 1` operation's serial.
     #[cold]
-    pub(crate) fn refresh_until_next_version(&mut self) {
-        let version = self.version;
-        while self.version == version {
-            self.refresh();
-            if self.version == version {
-                std::thread::yield_now();
+    pub(crate) fn shift_preserving_newer_serial(&mut self, previous: u64, op_serial: u64) {
+        if self.serial == op_serial {
+            self.shift(previous, op_serial);
+        } else {
+            let version = self.version;
+            while self.version == version {
+                self.refresh();
+                if self.version == version {
+                    std::thread::yield_now();
+                }
             }
         }
     }

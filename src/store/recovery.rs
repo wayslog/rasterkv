@@ -237,6 +237,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         self.restore_hybrid_log(index_meta.log_begin_address, end)?;
         self.cpr_start_tail.store(end);
+        if self.external_index_buckets.is_none() {
+            self.checkpoint_floor.store(index_meta.log_begin_address);
+            *self
+                .last_index_checkpoint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                Some((index_meta.version, index_meta.log_begin_address));
+        }
         *self
             .continue_tokens
             .lock()

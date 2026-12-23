@@ -625,3 +625,168 @@ fn compaction_does_not_truncate_after_read_failure_or_corruption() {
         assert_eq!(store.begin_address(), begin);
     }
 }
+
+#[test]
+fn compaction_defers_segment_deletion_until_next_checkpoint_commits_or_prunes() {
+    let dir = TestDirectory::new("compact-deferred-segment-floor");
+    let log_dir = dir.0.join("log");
+    let ckpt_dir = dir.0.join("checkpoints");
+    let open_store = || {
+        FasterKv::<u64, AtomicU64>::open(StoreConfig {
+            index_buckets: 1 << 10,
+            filepath: Some(log_dir.clone()),
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            device: DeviceOptions {
+                segment_bits: 16, // 64 KiB segments (16 x 4 KiB pages)
+                ..DeviceOptions::default()
+            },
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        })
+        .unwrap()
+    };
+
+    const KEYS: u64 = 600;
+    let store = open_store();
+    let t1 = {
+        let mut s = store.start_session();
+        for k in 0..KEYS {
+            assert_eq!(s.upsert(&mut Op::new(k, k + 100), k + 1), Status::Ok);
+        }
+        let tok = store.checkpoint(None, None).expect("checkpoint starts");
+        assert!(s.complete_pending(true));
+        tok
+    };
+    assert!(log_dir.join("log.log0").exists());
+
+    // Helper: shift read-only to tail and wait for flushes with no active session pinning epochs,
+    // then overwrite all keys (forcing RCU append across 64 KiB segments).
+    let append_rounds = |store: &FasterKv<u64, AtomicU64>, base_val: u64, base_serial: u64| {
+        for round in 1..=4u64 {
+            store.shift_read_only_to(store.tail_address());
+            store.wait_for_flushes().unwrap();
+            let mut s = store.start_session();
+            for k in 0..KEYS {
+                assert_eq!(
+                    s.upsert(
+                        &mut Op::new(k, k + base_val + round * 1000),
+                        base_serial + round * 10_000 + k
+                    ),
+                    Status::Ok
+                );
+            }
+        }
+        store.shift_read_only_to(store.tail_address());
+        store.wait_for_flushes().unwrap();
+    };
+
+    // Overwrite keys across additional 64 KiB segments and compact past segment 0
+    // WITHOUT taking a new checkpoint (simulating AutoCompaction or pre-checkpoint crash).
+    append_rounds(&store, 100, 0);
+    {
+        let until = store.safe_read_only_address();
+        assert!(
+            store.log_device_offset(until) >= (1 << 16),
+            "compaction target must cross segment 0"
+        );
+        let mut s = store.start_session();
+        let res = s.compact(until, true, 2, false).unwrap();
+        assert_eq!(res.begin_address, until);
+    }
+    assert!(
+        log_dir.join("log.log0").exists(),
+        "segment 0 must remain on disk while t1 still depends on it"
+    );
+    drop(store);
+
+    // Simulate crash recovery back to t1 (also tests `scan_committed_checkpoints` on reopen).
+    let mut store = open_store();
+    store.recover(t1, t1).unwrap();
+    {
+        let mut s = store.start_session();
+        for k in 0..KEYS {
+            let mut op = Op::new(k, 0);
+            match s.read(&mut op, k + 1) {
+                Status::Ok => assert_eq!(op.input, k + 100),
+                Status::Pending => {
+                    assert!(s.complete_pending(true));
+                    assert_eq!(op.out.get(), Some((Status::Ok, k + 100)));
+                }
+                other => panic!("unexpected status {other:?} for key {k}"),
+            }
+        }
+    }
+
+    // Full compaction WITH checkpoint must keep segment 0 until t2 commits, then unlink it.
+    append_rounds(&store, 5000, 100_000);
+    let t2 = {
+        let until = store.safe_read_only_address();
+        assert!(store.log_device_offset(until) >= (1 << 16));
+        let mut s = store.start_session();
+        s.compact(until, true, 2, true)
+            .unwrap()
+            .checkpoint
+            .unwrap()
+            .unwrap()
+    };
+    assert!(
+        !log_dir.join("log.log0").exists(),
+        "segment 0 must be deleted once t2 commits past it"
+    );
+    drop(store);
+
+    let mut store = open_store();
+    store.recover(t2, t2).unwrap();
+    let seg_t2 = (store.log_device_offset(store.begin_address()) >> 16) as usize;
+    assert!(seg_t2 >= 1);
+
+    // Split `checkpoint_index` + `checkpoint_hybrid_log` also releases deferred segments on log commit.
+    append_rounds(&store, 9000, 200_000);
+    let (idx3, log3, seg_before_split) = {
+        let until = store.safe_read_only_address();
+        assert!((store.log_device_offset(until) >> 16) as usize > seg_t2);
+        let mut s = store.start_session();
+        let _ = s.compact(until, true, 2, false).unwrap();
+        let seg_file = log_dir.join(format!("log.log{seg_t2}"));
+        assert!(seg_file.exists(), "deferred before split checkpoint");
+        let idx_tok = store.checkpoint_index(None).unwrap();
+        assert!(s.complete_pending(true));
+        assert!(
+            seg_file.exists(),
+            "index-only checkpoint alone must not delete t2's segment before log commits"
+        );
+        let log_tok = store.checkpoint_hybrid_log(None).unwrap();
+        assert!(s.complete_pending(true));
+        assert!(
+            !seg_file.exists(),
+            "paired hybrid-log checkpoint commit must release deferred segment"
+        );
+        (
+            idx_tok,
+            log_tok,
+            (store.log_device_offset(until) >> 16) as usize,
+        )
+    };
+    drop(store);
+
+    let mut store = open_store();
+    store.recover(idx3, log3).unwrap();
+    append_rounds(&store, 12_000, 300_000);
+    {
+        let until = store.safe_read_only_address();
+        assert!((store.log_device_offset(until) >> 16) as usize > seg_before_split);
+        let mut s = store.start_session();
+        let _ = s.compact(until, true, 2, false).unwrap();
+    }
+    let seg_file = log_dir.join(format!("log.log{seg_before_split}"));
+    assert!(seg_file.exists());
+    store.prune_checkpoints_except(&[]).unwrap();
+    assert!(
+        !seg_file.exists(),
+        "pruning all checkpoints must release deferred segments"
+    );
+}

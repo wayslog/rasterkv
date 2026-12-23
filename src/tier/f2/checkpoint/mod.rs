@@ -157,6 +157,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         let (persistence, ready, hot) = match hot_path {
             Some(hot_dir) => {
                 let persistence = Persistence::new(catalog_root, effective_max_completed);
+                cleanup_aborted_initial_checkpoints(
+                    persistence.catalog_opt().as_deref(),
+                    &hot_dir,
+                    &cold,
+                )?;
                 let ready =
                     !has_existing_f2_checkpoint(persistence.catalog_opt().as_deref(), &hot_dir)?;
                 let hot = FasterKv::open(StoreConfig {
@@ -242,6 +247,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 match hot_path {
                     Some(hot_dir) => {
                         let persistence = Persistence::new(catalog_root, effective_max_completed);
+                        cleanup_aborted_initial_checkpoints(
+                            persistence.catalog_opt().as_deref(),
+                            &hot_dir,
+                            &cold,
+                        )?;
                         let ready = !has_existing_f2_checkpoint(
                             persistence.catalog_opt().as_deref(),
                             &hot_dir,
@@ -1463,6 +1473,94 @@ fn has_existing_f2_checkpoint(catalog_path: Option<&Path>, hot_dir: &Path) -> io
         return Ok(true);
     }
     Ok(!hot_checkpoint_tokens(hot_dir)?.is_empty())
+}
+
+/// Removes orphaned `<Guid>` checkpoint subdirectories left behind when the
+/// very first F2 checkpoint crashed before completing Phase 2 (`cold` CPR).
+///
+/// Never removes anything if:
+/// - `f2-checkpoints` already exists,
+/// - any token already reached Phase-2 `cold/cpr-checkpoints/<tok>/info.dat`, or
+/// - any `info.dat` file contains corrupt bytes (`InvalidData`), preserving
+///   fail-closed `Status::Corruption` detection on damaged committed stores.
+fn cleanup_aborted_initial_checkpoints(
+    catalog_path: Option<&Path>,
+    hot_dir: &Path,
+    cold_dir: &Path,
+) -> io::Result<()> {
+    if let Some(cat) = catalog_path
+        && cat.try_exists()?
+    {
+        return Ok(());
+    }
+    let cold_index_dir = cold_dir.join("cold-index");
+    let roots = [hot_dir, cold_dir, cold_index_dir.as_path()];
+    let mut tokens = std::collections::BTreeSet::new();
+    for root in roots {
+        for sub in ["index-checkpoints", "cpr-checkpoints"] {
+            let parent = root.join(sub);
+            let entries = match fs::read_dir(&parent) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && !parent.try_exists()? => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if let Some(tok) = Guid::parse(name_str)
+                    && name_str.eq_ignore_ascii_case(&tok.to_string())
+                {
+                    tokens.insert(tok);
+                }
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let cold_dirs = CheckpointDirs {
+        root: cold_dir.to_path_buf(),
+    };
+    for &tok in &tokens {
+        if cold_dirs.log(tok).join("info.dat").try_exists()? {
+            return Ok(());
+        }
+        for root in roots {
+            let dirs = CheckpointDirs {
+                root: root.to_path_buf(),
+            };
+            match crate::codec::IndexMetadata::read(&dirs.index(tok)) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            match crate::codec::LogMetadata::read(&dirs.log(tok)) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    for root in roots {
+        let dirs = CheckpointDirs {
+            root: root.to_path_buf(),
+        };
+        for &tok in &tokens {
+            dirs.remove(tok);
+        }
+        let _ = dirs.sync_parents();
+    }
+    Ok(())
 }
 
 fn checkpoint_hot<K: Key, V: Value>(

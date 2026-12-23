@@ -204,3 +204,63 @@ fn advancing_begin_before_the_first_disk_pin_releases_each_prepare_lock() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn shift_preserving_newer_serial_guards_uncommitted_async_serial_and_keeps_pipelined_serial() {
+    use crate::codec::SessionRecord;
+    for pipelined in [false, true] {
+        let base = std::env::temp_dir().join(format!("raster-shift-serial-{}", Guid::new()));
+        let root = base.join("checkpoints");
+        std::fs::create_dir_all(&base).unwrap();
+        let store = FasterKv::<u64, u64>::open(StoreConfig {
+            index_buckets: 64,
+            filepath: Some(base.join("log")),
+            checkpoint_dir: Some(root.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let mut s1 = store.start_session();
+        let mut s2 = store.start_session();
+        let guid1 = s1.guid();
+        s1.set_serial(9);
+        // Simulate an async routed RMW setting `s1.serial = 10` before parking.
+        s1.set_serial(10);
+        if pipelined {
+            // Simulate a subsequent synchronous v-era operation advancing `s1.serial = 15`.
+            s1.set_serial(15);
+        }
+
+        let token = store.checkpoint_hybrid_log(None).unwrap();
+        s1.refresh();
+        assert_eq!(s1.phase(), Phase::Prepare);
+        s2.refresh();
+        // Both sessions finished `Prepare`, so global state is now `InProgress(v + 1)`.
+        assert_eq!(store.system_state().phase, Phase::InProgress);
+
+        s1.shift_preserving_newer_serial(9, 10);
+        assert_eq!(s1.serial(), if pipelined { 15 } else { 10 });
+
+        // Drive the checkpoint to completion across both sessions.
+        while store.system_state().phase != Phase::Rest {
+            s1.refresh();
+            s2.refresh();
+            std::thread::yield_now();
+        }
+        let dirs = store.checkpoint_dirs().unwrap();
+        let persisted = SessionRecord::read(&dirs.log(token), guid1).unwrap();
+        assert_eq!(
+            persisted.serial,
+            if pipelined { 15 } else { 9 },
+            "pipelined={pipelined}"
+        );
+        drop(s1);
+        drop(s2);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
