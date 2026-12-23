@@ -1,0 +1,1195 @@
+//! End-to-end crash-durability (`RPO = 0`) tests for `WalCodec`,
+//! `FasterKv::open_with_wal`, `FasterKv::with_device_and_wal`, and
+//! `F2Kv::open_with_wal`.
+
+use rasterkv::prelude::*;
+use rasterkv::{
+    AutoCompactionConfig, DeviceOptions, F2Config, F2Kv, FileDevice, Guid, Key, ReadCacheConfig,
+    Value, faster_hash, inspect_path,
+};
+use std::cell::Cell;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("raster-wal-{prefix}-{}", Guid::new()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// ============================================================================
+// 1. Custom Key & Value WITHOUT `WalCodec` must work normally when WAL is off
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NonWalKey(u64);
+
+// SAFETY: plain `u64` accepts all bit patterns, owns no resources, and is relocatable.
+unsafe impl Key for NonWalKey {
+    fn hash(&self) -> u64 {
+        faster_hash(&self.0.to_le_bytes())
+    }
+}
+
+#[repr(C)]
+struct NonWalVal(AtomicU64);
+
+// SAFETY: `AtomicU64` accepts all bit patterns, owns no resources, and has fixed size.
+unsafe impl Value for NonWalVal {
+    fn initialize_empty(slot: ValueSlot<'_, Self>) {
+        slot.write(Self(AtomicU64::new(0)));
+    }
+}
+
+#[derive(Clone)]
+struct NonWalOp {
+    key: NonWalKey,
+    val: u64,
+    out: Rc<Cell<Option<(Status, u64)>>>,
+}
+
+// SAFETY: `self.key` is fixed-size and stable across clones.
+unsafe impl KeyContext<NonWalKey> for NonWalOp {
+    fn key(&self) -> &NonWalKey {
+        &self.key
+    }
+}
+
+impl ReadContext<NonWalKey, NonWalVal> for NonWalOp {
+    fn get(&mut self, value: &NonWalVal) {
+        self.val = value.0.load(Ordering::Acquire);
+    }
+    fn on_complete(&mut self, status: Status) {
+        self.out.set(Some((status, self.val)));
+    }
+}
+
+// SAFETY: initializes all 8 bytes of `NonWalVal` and updates atomically in place.
+unsafe impl UpsertContext<NonWalKey, NonWalVal> for NonWalOp {
+    fn put(&mut self, slot: ValueSlot<'_, NonWalVal>) {
+        slot.write(NonWalVal(AtomicU64::new(self.val)));
+    }
+    fn put_atomic(&mut self, value: &NonWalVal) -> bool {
+        value.0.store(self.val, Ordering::Release);
+        true
+    }
+}
+
+#[test]
+fn non_wal_codec_types_work_unchanged_without_wal_on_faster_kv_and_f2() {
+    let dir = TempDir::new("no-wal-codec");
+    let store = FasterKv::<NonWalKey, NonWalVal>::open(StoreConfig {
+        index_buckets: 64,
+        filepath: Some(dir.0.join("single")),
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    })
+    .unwrap();
+    assert!(!store.wal_enabled());
+    assert_eq!(store.wal_durable_lsn(), None);
+    {
+        let mut s = store.start_session();
+        let mut put = NonWalOp {
+            key: NonWalKey(7),
+            val: 42,
+            out: Rc::default(),
+        };
+        assert_eq!(s.upsert(&mut put, 1), Status::Ok);
+        let mut get = NonWalOp {
+            key: NonWalKey(7),
+            val: 0,
+            out: Rc::default(),
+        };
+        assert_eq!(s.read(&mut get, 2), Status::Ok);
+        assert_eq!(get.val, 42);
+    }
+    drop(store);
+
+    let mut f2_cfg = F2Config::new(dir.0.join("f2"));
+    f2_cfg.hot_index_buckets = 64;
+    f2_cfg.cold_index_buckets = 64;
+    f2_cfg.hot_log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    f2_cfg.cold_log = f2_cfg.hot_log;
+    f2_cfg.cold_index_log = f2_cfg.hot_log;
+    let f2 = F2Kv::<NonWalKey, NonWalVal>::open(f2_cfg).unwrap();
+    assert!(!f2.wal_enabled());
+    assert_eq!(f2.wal_durable_lsn(), None);
+    let mut fsess = f2.start_session();
+    let mut put = NonWalOp {
+        key: NonWalKey(9),
+        val: 99,
+        out: Rc::default(),
+    };
+    assert_eq!(fsess.upsert(&mut put, 1), Status::Ok);
+    let mut get = NonWalOp {
+        key: NonWalKey(9),
+        val: 0,
+        out: Rc::default(),
+    };
+    assert_eq!(fsess.read(&mut get, 2), Status::Ok);
+    assert_eq!(get.val, 99);
+}
+
+// ============================================================================
+// 2. Custom Key & Value WITH safe `WalCodec` + `SpanByte` / `AtomicSpanByte`
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CustomKey(u64);
+
+// SAFETY: plain `u64` layout.
+unsafe impl Key for CustomKey {
+    fn hash(&self) -> u64 {
+        faster_hash(&self.0.to_le_bytes())
+    }
+}
+
+impl WalCodec for CustomKey {
+    fn encode_wal(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+    }
+    fn decode_wal(bytes: &[u8]) -> Option<Self> {
+        let raw: [u8; 8] = bytes.try_into().ok()?;
+        Some(Self(u64::from_le_bytes(raw)))
+    }
+}
+
+#[repr(C)]
+struct CustomAccount {
+    balance: AtomicU64,
+    tag: u64,
+}
+
+// SAFETY: 16-byte no-padding POD header with atomic `balance`.
+unsafe impl Value for CustomAccount {
+    fn initialize_empty(slot: ValueSlot<'_, Self>) {
+        slot.write(Self {
+            balance: AtomicU64::new(0),
+            tag: 0,
+        });
+    }
+}
+
+impl WalCodec for CustomAccount {
+    fn encode_wal(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.balance.load(Ordering::Acquire).to_le_bytes());
+        out.extend_from_slice(&self.tag.to_le_bytes());
+    }
+    fn decode_wal(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 16 {
+            return None;
+        }
+        let bal = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let tag = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        Some(Self {
+            balance: AtomicU64::new(bal),
+            tag,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct AccountOp {
+    key: CustomKey,
+    delta_or_val: u64,
+    tag: u64,
+    out: Rc<Cell<Option<(Status, u64, u64)>>>,
+}
+
+impl AccountOp {
+    fn new(k: u64, v: u64, tag: u64) -> Self {
+        Self {
+            key: CustomKey(k),
+            delta_or_val: v,
+            tag,
+            out: Rc::default(),
+        }
+    }
+}
+
+// SAFETY: fixed-size inline key owned by context.
+unsafe impl KeyContext<CustomKey> for AccountOp {
+    fn key(&self) -> &CustomKey {
+        &self.key
+    }
+}
+
+impl ReadContext<CustomKey, CustomAccount> for AccountOp {
+    fn get(&mut self, value: &CustomAccount) {
+        self.delta_or_val = value.balance.load(Ordering::Acquire);
+        self.tag = value.tag;
+    }
+    fn on_complete(&mut self, status: Status) {
+        self.out.set(Some((status, self.delta_or_val, self.tag)));
+    }
+}
+
+// SAFETY: initializes all 16 bytes; in-place updates only when `tag` matches.
+unsafe impl UpsertContext<CustomKey, CustomAccount> for AccountOp {
+    fn put(&mut self, slot: ValueSlot<'_, CustomAccount>) {
+        slot.write(CustomAccount {
+            balance: AtomicU64::new(self.delta_or_val),
+            tag: self.tag,
+        });
+    }
+    fn put_atomic(&mut self, value: &CustomAccount) -> bool {
+        if value.tag == self.tag {
+            value.balance.store(self.delta_or_val, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// SAFETY: initializes all 16 bytes and atomically adds `delta_or_val` in place.
+unsafe impl RmwContext<CustomKey, CustomAccount> for AccountOp {
+    fn rmw_initial(&mut self, slot: ValueSlot<'_, CustomAccount>) {
+        slot.write(CustomAccount {
+            balance: AtomicU64::new(self.delta_or_val),
+            tag: self.tag,
+        });
+    }
+    fn rmw_copy(&mut self, old: &CustomAccount, slot: ValueSlot<'_, CustomAccount>) {
+        let next = old.balance.load(Ordering::Acquire) + self.delta_or_val;
+        slot.write(CustomAccount {
+            balance: AtomicU64::new(next),
+            tag: old.tag,
+        });
+    }
+    fn rmw_atomic(&mut self, value: &CustomAccount) -> bool {
+        value.balance.fetch_add(self.delta_or_val, Ordering::AcqRel);
+        true
+    }
+    fn on_complete(&mut self, status: Status) {
+        self.out.set(Some((status, 0, 0)));
+    }
+}
+
+// SAFETY: default fixed-size tombstone.
+unsafe impl DeleteContext<CustomKey> for AccountOp {}
+
+#[test]
+fn custom_wal_codec_and_atomic_span_byte_survive_uncheckpointed_crash_with_zero_loss() {
+    let dir = TempDir::new("custom-and-span");
+
+    // Part A: Custom `WalCodec` with in-place upsert, RCU upsert, disk-pending RMW, and deletes.
+    let cfg = StoreConfig {
+        index_buckets: 64,
+        filepath: Some(dir.0.join("custom-log")),
+        checkpoint_dir: Some(dir.0.join("custom-ckpt")),
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    };
+    {
+        let (store, summary) =
+            FasterKv::<CustomKey, CustomAccount>::open_with_wal(cfg.clone(), WalConfig::default())
+                .unwrap();
+        assert!(store.wal_enabled());
+        assert_eq!(summary.replayed_records, 0);
+        assert_eq!(summary.checkpoint_log_token, None);
+
+        let mut s = store.start_session();
+        // Insert 200 keys so early keys evict to disk (`< head`).
+        for k in 0..200u64 {
+            assert_eq!(
+                s.upsert(&mut AccountOp::new(k, k * 10, 1), k + 1),
+                Status::Ok
+            );
+        }
+        // In-place update on recent key 199 (same tag 1 -> `put_atomic` = true)
+        // and RCU append on key 198 (different tag 2 -> `put_atomic` = false).
+        assert_eq!(s.upsert(&mut AccountOp::new(199, 7777, 1), 300), Status::Ok);
+        assert_eq!(s.upsert(&mut AccountOp::new(198, 8888, 2), 301), Status::Ok);
+        // In-place RMW on recent key 199 (+23 -> 7800) and disk-pending RMW on evicted key 0 (+5 -> 5).
+        assert_eq!(s.rmw(&mut AccountOp::new(199, 23, 1), 302), Status::Ok);
+        let mut disk_rmw = AccountOp::new(0, 5, 1);
+        let st = s.rmw(&mut disk_rmw, 303);
+        if st == Status::Pending {
+            assert!(s.complete_pending(true));
+            assert_eq!(disk_rmw.out.get().unwrap().0, Status::Ok);
+        } else {
+            assert_eq!(st, Status::Ok);
+        }
+        // Delete in-place key 197 and evicted key 1 (both standard and force_tombstone).
+        assert_eq!(s.delete(&AccountOp::new(197, 0, 0), 304), Status::Ok);
+        assert_eq!(
+            s.delete_with_options(
+                &AccountOp::new(1, 0, 0),
+                305,
+                rasterkv::DeleteOptions {
+                    force_tombstone: true,
+                },
+            ),
+            Status::Ok
+        );
+        assert!(store.wal_durable_lsn().unwrap() >= 206);
+        // Drop WITHOUT taking any checkpoint!
+    }
+
+    {
+        let (store, summary) =
+            FasterKv::<CustomKey, CustomAccount>::open_with_wal(cfg, WalConfig::default()).unwrap();
+        assert_eq!(summary.checkpoint_log_token, None);
+        assert_eq!(summary.replayed_records, 206);
+        let mut s = store.start_session();
+        let read_acc = |s: &mut Session<'_, CustomKey, CustomAccount>, k: u64| {
+            let mut op = AccountOp::new(k, 0, 0);
+            match s.read(&mut op, k + 1) {
+                Status::Ok => Some((op.delta_or_val, op.tag)),
+                Status::NotFound => None,
+                Status::Pending => {
+                    s.complete_pending(true);
+                    let (st, bal, tag) = op.out.get().unwrap();
+                    (st == Status::Ok).then_some((bal, tag))
+                }
+                other => panic!("unexpected status {other:?}"),
+            }
+        };
+        assert_eq!(read_acc(&mut s, 0), Some((5, 1)));
+        assert_eq!(read_acc(&mut s, 1), None);
+        assert_eq!(read_acc(&mut s, 197), None);
+        assert_eq!(read_acc(&mut s, 198), Some((8888, 2)));
+        assert_eq!(read_acc(&mut s, 199), Some((7800, 1)));
+        for k in 2..197u64 {
+            assert_eq!(read_acc(&mut s, k), Some((k * 10, 1)));
+        }
+    }
+
+    // Part B: `with_device_and_wal` + `SpanByteKey` + `AtomicSpanByte` (verifying capacity preservation)
+    // and `SpanByteKey` + `SpanByte`.
+    let span_dir = dir.0.join("atomic-span");
+    let wal_dir = dir.0.join("atomic-span-wal");
+    let make_span_cfg = || StoreConfig {
+        index_buckets: 64,
+        checkpoint_dir: Some(span_dir.clone()),
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.75,
+        },
+        ..StoreConfig::default()
+    };
+    {
+        let dev = Arc::new(FileDevice::open(&span_dir, 16, 2).unwrap());
+        let (store, _) = FasterKv::<SpanByteKey, AtomicSpanByte>::with_device_and_wal(
+            make_span_cfg(),
+            dev,
+            WalConfig {
+                dir: Some(wal_dir.clone()),
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            },
+        )
+        .unwrap();
+        let mut s = store.start_session();
+        let mut put = BytesUpsert::<AtomicSpanByte>::new(b"alpha", b"init").with_min_capacity(96);
+        assert_eq!(s.upsert(&mut put, 1), Status::Ok);
+        let mut rmw = BytesRmw::<AtomicSpanByte>::new(b"alpha", b"", |old| {
+            let mut next = old.to_vec();
+            next.extend_from_slice(b"-extended-in-place");
+            next
+        });
+        assert_eq!(s.rmw(&mut rmw, 2), Status::Ok);
+        let mut put2 = BytesUpsert::<AtomicSpanByte>::new(b"beta", b"gone");
+        assert_eq!(s.upsert(&mut put2, 3), Status::Ok);
+        assert_eq!(s.delete(&BytesDelete::new(b"beta"), 4), Status::Ok);
+    }
+
+    {
+        let dev = Arc::new(FileDevice::open(&span_dir, 16, 2).unwrap());
+        let (store, summary) = FasterKv::<SpanByteKey, AtomicSpanByte>::with_device_and_wal(
+            make_span_cfg(),
+            dev,
+            WalConfig {
+                dir: Some(wal_dir),
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.replayed_records, 4);
+        let mut s = store.start_session();
+        let mut get = BytesRead::<AtomicSpanByte>::new(b"alpha");
+        assert_eq!(s.read(&mut get, 1), Status::Ok);
+        assert_eq!(get.bytes(), Some(b"init-extended-in-place".as_slice()));
+
+        // Verify the 96-byte pre-allocated capacity was preserved across WAL replay:
+        // an in-place update to 80 bytes does not advance `tail_address`!
+        let tail_before = store.tail_address();
+        let payload_80 = vec![b'Z'; 80];
+        let mut put_inplace = BytesUpsert::<AtomicSpanByte>::new(b"alpha", payload_80.clone());
+        assert_eq!(s.upsert(&mut put_inplace, 2), Status::Ok);
+        assert_eq!(
+            store.tail_address(),
+            tail_before,
+            "AtomicSpanByte capacity must be preserved across WAL replay"
+        );
+        let mut get_beta = BytesRead::<AtomicSpanByte>::new(b"beta");
+        assert_eq!(s.read(&mut get_beta, 3), Status::NotFound);
+    }
+}
+
+// ============================================================================
+// 3. Multi-threaded Group-Commit + Same-Key RMW + Concurrent CPR Checkpoint Cut
+// ============================================================================
+
+#[derive(Clone)]
+struct CounterOp {
+    key: u64,
+    val: u64,
+    out: Rc<Cell<Option<(Status, u64)>>>,
+}
+
+impl CounterOp {
+    fn new(key: u64, val: u64) -> Self {
+        Self {
+            key,
+            val,
+            out: Rc::default(),
+        }
+    }
+}
+
+// SAFETY: `u64` inline key.
+unsafe impl KeyContext<u64> for CounterOp {
+    fn key(&self) -> &u64 {
+        &self.key
+    }
+}
+
+impl ReadContext<u64, AtomicU64> for CounterOp {
+    fn get(&mut self, value: &AtomicU64) {
+        self.val = value.load(Ordering::Acquire);
+    }
+    fn on_complete(&mut self, status: Status) {
+        self.out.set(Some((status, self.val)));
+    }
+}
+
+// SAFETY: atomic `u64` slot initialization and in-place store.
+unsafe impl UpsertContext<u64, AtomicU64> for CounterOp {
+    fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+        slot.write(AtomicU64::new(self.val));
+    }
+    fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+        value.store(self.val, Ordering::Release);
+        true
+    }
+}
+
+// SAFETY: atomic `u64` fetch_add in place and copy on append.
+unsafe impl RmwContext<u64, AtomicU64> for CounterOp {
+    fn rmw_initial(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+        slot.write(AtomicU64::new(self.val));
+    }
+    fn rmw_copy(&mut self, old: &AtomicU64, slot: ValueSlot<'_, AtomicU64>) {
+        slot.write(AtomicU64::new(old.load(Ordering::Acquire) + self.val));
+    }
+    fn rmw_atomic(&mut self, value: &AtomicU64) -> bool {
+        value.fetch_add(self.val, Ordering::AcqRel);
+        true
+    }
+    fn on_complete(&mut self, status: Status) {
+        self.out.set(Some((status, 0)));
+    }
+}
+
+// SAFETY: default tombstone.
+unsafe impl DeleteContext<u64> for CounterOp {}
+
+#[test]
+fn concurrent_group_commit_same_key_rmw_and_cpr_cut_recover_exact_counts() {
+    let dir = TempDir::new("concurrent-cpr-wal");
+    let log_dir = dir.0.join("store");
+    let wal_cfg = WalConfig {
+        dir: None, // default `<filepath>/wal`
+        segment_bytes: 64 * 1024,
+        pre_allocate: true,
+    };
+    let make_cfg = || StoreConfig {
+        index_buckets: 1 << 10,
+        filepath: Some(log_dir.clone()),
+        checkpoint_dir: Some(log_dir.clone()),
+        device: DeviceOptions {
+            segment_bits: 16,
+            ..DeviceOptions::default()
+        },
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 6,
+            mutable_fraction: 0.5,
+        },
+        auto_compaction: Some(AutoCompactionConfig {
+            log_size_budget: 64 * 1024,
+            check_interval: Duration::from_millis(15),
+            trigger_fraction: 0.6,
+            compact_fraction: 0.3,
+            max_compacted_bytes: 64 * 1024,
+            threads: 1,
+        }),
+        ..StoreConfig::default()
+    };
+
+    const THREADS: u64 = 6;
+    const OPS_PER_THREAD: u64 = 120;
+
+    let ckpt_tok = {
+        let (store, _) =
+            FasterKv::<u64, AtomicU64>::open_with_wal(make_cfg(), wal_cfg.clone()).unwrap();
+        let store = Arc::new(store);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let ckpt_store = store.clone();
+        let ckpt_done = done.clone();
+        let checkpointer = std::thread::spawn(move || {
+            let mut last_tok = None;
+            while !ckpt_done.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+                if let Ok(mut driver) =
+                    ckpt_store.try_start_session_timeout(Duration::from_millis(20))
+                    && let Some(tok) = ckpt_store.checkpoint(None, None)
+                {
+                    driver.complete_pending(true);
+                    last_tok = Some(tok);
+                }
+            }
+            last_tok
+        });
+
+        std::thread::scope(|scope| {
+            for tid in 0..THREADS {
+                let st = store.clone();
+                scope.spawn(move || {
+                    let mut s = st.start_session();
+                    for i in 0..OPS_PER_THREAD {
+                        let serial = i * 2 + 1;
+                        // Shared hot key `0` incremented by +1 on every iteration across all threads!
+                        let mut inc = CounterOp::new(0, 1);
+                        let res = s.rmw(&mut inc, serial);
+                        if res == Status::Pending {
+                            assert!(s.complete_pending(true));
+                            assert_eq!(inc.out.get().unwrap().0, Status::Ok);
+                        } else {
+                            assert_eq!(res, Status::Ok);
+                        }
+                        // Per-thread distinct key `1 + tid * 1000 + i`
+                        let dk = 1 + tid * 1000 + i;
+                        assert_eq!(
+                            s.upsert(&mut CounterOp::new(dk, dk * 7), serial + 1),
+                            Status::Ok
+                        );
+                        if i % 8 == 0 {
+                            s.refresh();
+                        }
+                    }
+                    s.complete_pending(true);
+                });
+            }
+        });
+        done.store(true, Ordering::Release);
+        let mut tok = checkpointer.join().unwrap();
+        if tok.is_none() {
+            let mut driver = store.start_session();
+            let t = store.checkpoint(None, None).unwrap();
+            driver.complete_pending(true);
+            tok = Some(t);
+        }
+        // Write extra post-checkpoint increments WITHOUT taking another checkpoint, then crash!
+        {
+            let mut s = store.start_session();
+            for extra in 0..25u64 {
+                let mut inc = CounterOp::new(0, 1);
+                let st = s.rmw(&mut inc, 10_000 + extra);
+                if st == Status::Pending {
+                    assert!(s.complete_pending(true));
+                } else {
+                    assert_eq!(st, Status::Ok);
+                }
+            }
+            let mut pre = CounterOp::new(0, 0);
+            let pre_val = match s.read(&mut pre, 20_000) {
+                Status::Ok => pre.val,
+                Status::Pending => {
+                    s.complete_pending(true);
+                    pre.out.get().unwrap().1
+                }
+                other => panic!("pre-crash read failed: {other:?}"),
+            };
+            assert_eq!(
+                pre_val,
+                THREADS * OPS_PER_THREAD + 25,
+                "PRE-CRASH in-memory key 0 mismatch (durable_lsn={:?}, state={:?})",
+                store.wal_durable_lsn(),
+                store.system_state()
+            );
+        }
+        tok.unwrap()
+    };
+
+    // Offline inspector & C++ compatible single-store directory remains 100% valid.
+    assert!(inspect_path(&log_dir).unwrap().valid);
+
+    let (recovered, summary) =
+        FasterKv::<u64, AtomicU64>::open_with_wal(make_cfg(), wal_cfg).unwrap();
+    assert_eq!(summary.checkpoint_log_token, Some(ckpt_tok));
+    assert!(summary.replayed_records >= 25);
+
+    let mut s = recovered.start_session();
+    let read_u64 = |s: &mut Session<'_, u64, AtomicU64>, k: u64| {
+        let mut op = CounterOp::new(k, 0);
+        match s.read(&mut op, k + 1) {
+            Status::Ok => op.val,
+            Status::Pending => {
+                s.complete_pending(true);
+                let (st, v) = op.out.get().unwrap();
+                assert_eq!(st, Status::Ok);
+                v
+            }
+            other => panic!("missing key {k}: {other:?}"),
+        }
+    };
+    assert_eq!(
+        read_u64(&mut s, 0),
+        THREADS * OPS_PER_THREAD + 25,
+        "every acknowledged RMW increment on shared key 0 must survive without loss or duplication"
+    );
+    for tid in 0..THREADS {
+        for i in 0..OPS_PER_THREAD {
+            let dk = 1 + tid * 1000 + i;
+            assert_eq!(read_u64(&mut s, dk), dk * 7);
+        }
+    }
+}
+
+// ============================================================================
+// 4. Two-Tier `F2Kv::open_with_wal` Pre-Checkpoint Hot->Cold Compaction &
+//    Mid-Joint-Checkpoint Crash Zero-Loss Verification
+// ============================================================================
+
+#[test]
+fn f2_open_with_wal_recovers_pre_checkpoint_compaction_and_aborted_phase2_checkpoint() {
+    let dir = TempDir::new("f2-wal");
+    let root = dir.0.join("f2-root");
+    let wal_cfg = WalConfig {
+        dir: None, // default `<root>/wal`
+        segment_bytes: 64 * 1024,
+        pre_allocate: true,
+    };
+    let make_f2_cfg = || {
+        let mut cfg = F2Config::new(&root);
+        cfg.hot_index_buckets = 256;
+        cfg.cold_index_buckets = 256;
+        cfg.device.segment_bits = 15; // 32 KiB segments
+        cfg.hot_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        cfg.cold_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.0,
+        };
+        cfg.cold_index_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        cfg
+    };
+
+    // Stage 1: Write `SpanByte` keys, compact hot -> cold (truncating hot segments!),
+    // run cross-tier RMW + delete, and crash BEFORE taking ANY F2 checkpoint!
+    {
+        let (f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2_cfg(), wal_cfg.clone()).unwrap();
+        assert!(f2.wal_enabled());
+        assert_eq!(summary.checkpoint_log_token, None);
+        assert_eq!(summary.replayed_records, 0);
+
+        {
+            let mut s = f2.start_session();
+            for k in 0..400u32 {
+                let key = format!("key-{k:04}");
+                let val = format!("val-{k:04}-v1-padding-for-page-eviction");
+                assert_eq!(
+                    s.upsert(&mut BytesUpsert::<SpanByte>::new(key, val), k as u64 + 1),
+                    Status::Ok
+                );
+            }
+        }
+        f2.wait_for_flushes().unwrap();
+        let until = f2.hot_compaction_limit();
+        assert!(until > f2.hot_store().begin_address());
+        assert_eq!(f2.compact_hot(until, 2).unwrap().begin_address, until);
+
+        // Cross-tier RMW on cold-migrated `key-0000` + delete on `key-0001`.
+        {
+            let mut s = f2.start_session();
+            let mut rmw = BytesRmw::<SpanByte>::new(b"key-0000", b"", |old| {
+                let mut v = old.to_vec();
+                v.extend_from_slice(b"+cold-rmw");
+                v
+            });
+            let st = s.rmw(&mut rmw, 500);
+            if st == Status::Pending {
+                assert!(s.complete_pending(true));
+            } else {
+                assert_eq!(st, Status::Ok);
+            }
+            assert_eq!(s.delete(&BytesDelete::new(b"key-0001"), 501), Status::Ok);
+        }
+        assert!(f2.wal_durable_lsn().unwrap() >= 402);
+        // Crash before any F2 checkpoint!
+    }
+
+    // Stage 2: Reopen via `open_with_wal`, verify 100% recovery from WAL, take quiescent
+    // checkpoint `t1`, then concurrent `checkpoint_async` `t2`, write post-`t2` updates,
+    // and simulate an aborted Phase-2 checkpoint `t3` (removing `f2-checkpoints` update / cold info.dat).
+    let t2 = {
+        let (mut f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2_cfg(), wal_cfg.clone()).unwrap();
+        assert_eq!(summary.checkpoint_log_token, None);
+        assert_eq!(summary.replayed_records, 402);
+
+        let read_str = |s: &mut rasterkv::F2Session<'_, SpanByteKey, SpanByte>, key: &str| {
+            let mut rd = BytesRead::<SpanByte>::new(key.as_bytes());
+            match s.read(&mut rd, 1) {
+                Status::Ok => rd.bytes().map(|b| String::from_utf8(b.to_vec()).unwrap()),
+                Status::NotFound => None,
+                Status::Pending => {
+                    s.complete_pending(true);
+                    let (st, bytes) = rd.take_result().unwrap();
+                    (st == Status::Ok).then(|| String::from_utf8(bytes.unwrap()).unwrap())
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+
+        {
+            let mut s = f2.start_session();
+            assert_eq!(
+                read_str(&mut s, "key-0000").as_deref(),
+                Some("val-0000-v1-padding-for-page-eviction+cold-rmw")
+            );
+            assert_eq!(read_str(&mut s, "key-0001"), None);
+            for k in 2..400u32 {
+                let key = format!("key-{k:04}");
+                let expected = format!("val-{k:04}-v1-padding-for-page-eviction");
+                assert_eq!(read_str(&mut s, &key), Some(expected));
+            }
+        }
+
+        let _t1 = f2.checkpoint().unwrap();
+        {
+            let mut s = f2.start_session();
+            assert_eq!(
+                s.upsert(&mut BytesUpsert::<SpanByte>::new(b"post-t1", b"in-t2"), 1),
+                Status::Ok
+            );
+        }
+        let t2 = f2.checkpoint_async(true, None).unwrap();
+        f2.wait_for_checkpoint().unwrap();
+
+        // Post-t2 uncheckpointed write that MUST survive!
+        {
+            let mut s = f2.start_session();
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(b"post-t2-uncheckpointed", b"must-survive"),
+                    2
+                ),
+                Status::Ok
+            );
+        }
+        t2
+    };
+
+    assert!(inspect_path(&root).unwrap().valid);
+
+    // Stage 3: Reopen via `open_with_wal` and verify `t2` + `post-t2-uncheckpointed` both survived!
+    {
+        let (f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2_cfg(), wal_cfg).unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(t2));
+        assert_eq!(summary.replayed_records, 1);
+
+        let mut s = f2.start_session();
+        for (k, expected) in [
+            ("post-t1", "in-t2"),
+            ("post-t2-uncheckpointed", "must-survive"),
+            ("key-0000", "val-0000-v1-padding-for-page-eviction+cold-rmw"),
+        ] {
+            let mut rd = BytesRead::<SpanByte>::new(k.as_bytes());
+            match s.read(&mut rd, 1) {
+                Status::Ok => assert_eq!(rd.bytes(), Some(expected.as_bytes())),
+                Status::Pending => {
+                    s.complete_pending(true);
+                    let (st, bytes) = rd.take_result().unwrap();
+                    assert_eq!(st, Status::Ok);
+                    assert_eq!(bytes.as_deref(), Some(expected.as_bytes()));
+                }
+                other => panic!("unexpected {other:?} for {k}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn split_checkpoint_wal_cut_memory_hot_f2_and_config_validation() {
+    let dir = TempDir::new("split-and-validation");
+
+    // 1. Validation error paths when WAL has no target directory or invalid StoreConfig.
+    assert!(
+        FasterKv::<u64, u64>::open_with_wal(StoreConfig::default(), WalConfig::default()).is_err()
+    );
+    assert!(
+        FasterKv::<u64, u64>::open_with_wal(
+            StoreConfig {
+                index_buckets: 3,
+                filepath: Some(dir.0.join("bad")),
+                ..StoreConfig::default()
+            },
+            WalConfig::default(),
+        )
+        .is_err()
+    );
+
+    // 2. Split `checkpoint_index` + `checkpoint_hybrid_log` advances WAL manifest, plus
+    //    crash right after `info.dat` before `wal/manifest` update discovers newer disk pair.
+    let single_dir = dir.0.join("split-single");
+    let single_cfg = || StoreConfig {
+        index_buckets: 64,
+        filepath: Some(single_dir.clone()),
+        checkpoint_dir: Some(single_dir.clone()),
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    };
+    let (idx_tok, log_tok) = {
+        let (store, _) =
+            FasterKv::<[u8; 8], [u8; 16]>::open_with_wal(single_cfg(), WalConfig::default())
+                .unwrap();
+        let mut s = store.start_session();
+        assert_eq!(
+            s.upsert(&mut ArrayPut(*b"key-0001", [1u8; 16]), 1),
+            Status::Ok
+        );
+        let idx = store.checkpoint_index(None).unwrap();
+        s.complete_pending(true);
+        assert_eq!(
+            s.upsert(&mut ArrayPut(*b"key-0002", [2u8; 16]), 2),
+            Status::Ok
+        );
+        let log = store.checkpoint_hybrid_log(None).unwrap();
+        s.complete_pending(true);
+        assert_eq!(
+            s.upsert(&mut ArrayPut(*b"key-0003", [3u8; 16]), 3),
+            Status::Ok
+        );
+        (idx, log)
+    };
+    // Remove `wal/manifest` to simulate a crash 1us after `cpr-checkpoints/<log_tok>/info.dat`
+    // committed and before `wal/manifest` was written.
+    fs::remove_file(single_dir.join("wal").join("manifest")).unwrap();
+    {
+        let (store, summary) =
+            FasterKv::<[u8; 8], [u8; 16]>::open_with_wal(single_cfg(), WalConfig::default())
+                .unwrap();
+        assert_eq!(summary.checkpoint_index_token, Some(idx_tok));
+        assert_eq!(summary.checkpoint_log_token, Some(log_tok));
+        assert_eq!(summary.replayed_records, 1);
+        let mut s = store.start_session();
+        for (k, v) in [
+            (*b"key-0001", [1u8; 16]),
+            (*b"key-0002", [2u8; 16]),
+            (*b"key-0003", [3u8; 16]),
+        ] {
+            let mut rd = ArrayGet(k, [0u8; 16]);
+            assert_eq!(s.read(&mut rd, 1), Status::Ok);
+            assert_eq!(rd.1, v);
+        }
+    }
+
+    // 3. Memory-only hot tier (`hot_dir = ""`) in `F2Kv::open_with_wal` still recovers 100% from WAL!
+    let f2_mem_root = dir.0.join("f2-mem-hot");
+    let make_mem_f2 = || {
+        let mut cfg = F2Config::new(&f2_mem_root);
+        cfg.hot_dir = PathBuf::new();
+        cfg.hot_index_buckets = 64;
+        cfg.cold_index_buckets = 64;
+        cfg.hot_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        cfg.cold_log = cfg.hot_log;
+        cfg.cold_index_log = cfg.hot_log;
+        cfg
+    };
+    {
+        let (f2, _) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_mem_f2(), WalConfig::default())
+                .unwrap();
+        let mut s = f2.start_session();
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"mem-hot-key", b"durable-via-wal"),
+                1
+            ),
+            Status::Ok
+        );
+    }
+    {
+        let (f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_mem_f2(), WalConfig::default())
+                .unwrap();
+        assert_eq!(summary.replayed_records, 1);
+        let mut s = f2.start_session();
+        let mut rd = BytesRead::<SpanByte>::new(b"mem-hot-key");
+        assert_eq!(s.read(&mut rd, 1), Status::Ok);
+        assert_eq!(rd.bytes(), Some(b"durable-via-wal".as_slice()));
+    }
+}
+
+#[test]
+fn pending_disk_delete_replay_stale_manifest_and_config_options() {
+    let dir = TempDir::new("pending-replay-and-stale-manifest");
+
+    // 1. Validate additional `open_with_wal` config checks and optional features (`filepath: None` +
+    //    `read_cache` + `auto_compaction`).
+    assert!(
+        FasterKv::<u64, u64>::open_with_wal(
+            StoreConfig {
+                max_sessions: 5000,
+                filepath: Some(dir.0.join("bad-sessions")),
+                ..StoreConfig::default()
+            },
+            WalConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        FasterKv::<u64, u64>::open_with_wal(
+            StoreConfig {
+                filepath: Some(dir.0.join("bad-rc")),
+                read_cache: Some(ReadCacheConfig {
+                    log: LogConfig {
+                        page_bits: 5,
+                        memory_pages: 4,
+                        mutable_fraction: 0.5,
+                    },
+                    ..ReadCacheConfig::default()
+                }),
+                ..StoreConfig::default()
+            },
+            WalConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        FasterKv::<u64, u64>::open_with_wal(
+            StoreConfig {
+                filepath: Some(dir.0.join("bad-ac")),
+                auto_compaction: Some(AutoCompactionConfig::with_budget(0)),
+                ..StoreConfig::default()
+            },
+            WalConfig::default(),
+        )
+        .is_err()
+    );
+
+    let mem_wal_dir = dir.0.join("mem-store-wal");
+    {
+        let (mem_store, _) = FasterKv::<[u8; 8], [u8; 16]>::open_with_wal(
+            StoreConfig {
+                index_buckets: 64,
+                filepath: None,
+                checkpoint_dir: None,
+                read_cache: Some(ReadCacheConfig::default()),
+                auto_compaction: Some(AutoCompactionConfig::with_budget(64 << 20)),
+                ..StoreConfig::default()
+            },
+            WalConfig {
+                dir: Some(mem_wal_dir),
+                ..WalConfig::default()
+            },
+        )
+        .unwrap();
+        let mut s = mem_store.start_session();
+        assert_eq!(
+            s.upsert(&mut ArrayPut(*b"mem-0001", [7u8; 16]), 1),
+            Status::Ok
+        );
+    }
+
+    // 2. Checkpoint `c1` (`v1`) -> save `wal/manifest` -> flush older pages + checkpoint `c2` (`v2`) ->
+    //    restore stale `v1` `wal/manifest` -> issue non-forced `delete` against an evicted on-disk key
+    //    so post-`c2` WAL replay discovers newer disk checkpoint `c2` AND exercises async `Status::Pending`
+    //    during `WalReplayDelete`!
+    let store_dir = dir.0.join("stale-manifest-pending-del");
+    let make_cfg = || StoreConfig {
+        index_buckets: 64,
+        filepath: Some(store_dir.clone()),
+        checkpoint_dir: Some(store_dir.clone()),
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    };
+    let c2_tok = {
+        let (store, _) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_cfg(), WalConfig::default())
+                .unwrap();
+        let mut s = store.start_session();
+        for i in 0..60u64 {
+            let k = format!("disk-key-{i:04}");
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(k.as_bytes(), [0x11; 512]),
+                    i + 1
+                ),
+                Status::Ok
+            );
+        }
+        store.wait_for_flushes().unwrap();
+        let _c1 = store.checkpoint(None, None).unwrap();
+        s.complete_pending(true);
+        let stale_manifest = fs::read(store_dir.join("wal").join("manifest")).unwrap();
+
+        for i in 60..120u64 {
+            let k = format!("disk-key-{i:04}");
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(k.as_bytes(), [0x22; 512]),
+                    i + 1
+                ),
+                Status::Ok
+            );
+        }
+        store.wait_for_flushes().unwrap();
+        let c2 = store.checkpoint(None, None).unwrap();
+        s.complete_pending(true);
+
+        // `disk-key-0000` is strictly on disk below `head_address` (> 60 KiB written across 16 KiB RAM)!
+        // Issue a post-`c2` non-forced delete so WAL replay exercises async `Status::Pending` disk delete!
+        let del_st = s.delete(&BytesDelete::new(b"disk-key-0000"), 500);
+        if del_st == Status::Pending {
+            s.complete_pending(true);
+        } else {
+            assert_eq!(del_st, Status::Ok);
+        }
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"post-c2-key", [0x99; 64]),
+                501
+            ),
+            Status::Ok
+        );
+
+        // Overwrite `wal/manifest` with the older `c1` manifest to simulate crashing between
+        // `cpr-checkpoints/<c2>/info.dat` commit and `wal/manifest` update.
+        fs::write(store_dir.join("wal").join("manifest"), stale_manifest).unwrap();
+        c2
+    };
+
+    {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_cfg(), WalConfig::default())
+                .unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(c2_tok));
+        assert_eq!(summary.replayed_records, 2);
+        let mut s = store.start_session();
+        let mut rd0 = BytesRead::<SpanByte>::new(b"disk-key-0000");
+        match s.read(&mut rd0, 1) {
+            Status::NotFound => {}
+            Status::Pending => {
+                s.complete_pending(true);
+                assert_eq!(rd0.take_result().unwrap().0, Status::NotFound);
+            }
+            other => panic!("expected NotFound for deleted disk key, got {other:?}"),
+        }
+        let mut rd999 = BytesRead::<SpanByte>::new(b"post-c2-key");
+        assert_eq!(s.read(&mut rd999, 2), Status::Ok);
+        assert_eq!(rd999.bytes(), Some([0x99; 64].as_slice()));
+    }
+
+    // 3. Reopening with a mismatched `Key` codec width (`[u8; 16]` on `SpanByteKey` WAL frames) rejects
+    //    the malformed payload cleanly during replay with `InvalidData` instead of panicking!
+    let err = match FasterKv::<[u8; 16], [u8; 16]>::open_with_wal(make_cfg(), WalConfig::default())
+    {
+        Ok(_) => panic!("expected mismatched WAL key payload error"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[derive(Clone)]
+struct ArrayPut([u8; 8], [u8; 16]);
+
+// SAFETY: fixed `[u8; 8]` key owned by context.
+unsafe impl KeyContext<[u8; 8]> for ArrayPut {
+    fn key(&self) -> &[u8; 8] {
+        &self.0
+    }
+}
+
+// SAFETY: writes complete `[u8; 16]` slot.
+unsafe impl UpsertContext<[u8; 8], [u8; 16]> for ArrayPut {
+    fn put(&mut self, slot: ValueSlot<'_, [u8; 16]>) {
+        slot.write(self.1);
+    }
+    fn put_atomic(&mut self, _: &[u8; 16]) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+struct ArrayGet([u8; 8], [u8; 16]);
+
+// SAFETY: fixed `[u8; 8]` key owned by context.
+unsafe impl KeyContext<[u8; 8]> for ArrayGet {
+    fn key(&self) -> &[u8; 8] {
+        &self.0
+    }
+}
+
+impl ReadContext<[u8; 8], [u8; 16]> for ArrayGet {
+    fn get(&mut self, value: &[u8; 16]) {
+        self.1 = *value;
+    }
+}

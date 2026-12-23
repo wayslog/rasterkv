@@ -16,6 +16,9 @@ use crate::types::status::Status;
 /// Outcome of an internal attempt that may need to be re-run.
 enum Attempt {
     Done(Status),
+    /// Mutation succeeded in RAM and enqueued a WAL frame at `lsn`; wait for
+    /// batch `fdatasync` outside all spinlocks and CPR guards.
+    WalSync(u64),
     Retry,
     /// Read from the device: address, observed entry, old lock marked.
     Disk(Address, Address, bool),
@@ -379,6 +382,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             ) {
                 Attempt::Done(status) => return Outcome::Done(status),
+                Attempt::WalSync(lsn) => {
+                    return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                }
                 Attempt::Retry => {}
                 Attempt::Shift => return Outcome::Shift,
                 Attempt::RetryLater(marked) => return Outcome::RetryLater { marked },
@@ -422,13 +428,32 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             && address >= read_only
             && let Some(record) = record
         {
-            let info = record.info();
-            if !info.tombstone()
-                && (REST || self.cpr_allows_in_place(mode, address, info))
-                // SAFETY: published record in the mutable region.
-                && unsafe { ctx.put_atomic_ptr(record.value_ptr()) }
-            {
-                return Attempt::Done(Status::Ok);
+            if let Some(wal) = self.active_wal() {
+                let _stripe = wal.engine.lock_stripe(hash);
+                if self.skip_read_cache(slot.reload().entry.address()) != entry {
+                    return Attempt::Retry;
+                }
+                let info = record.info();
+                if !info.tombstone()
+                    && (REST || self.cpr_allows_in_place(mode, address, info))
+                    // SAFETY: published record in the mutable region.
+                    && unsafe { ctx.put_atomic_ptr(record.value_ptr()) }
+                {
+                    // SAFETY: record stays protected by the session's epoch.
+                    let lsn = unsafe {
+                        wal.enqueue_upsert(mode.version, record.key_ptr(), record.value_ptr())
+                    };
+                    return Attempt::WalSync(lsn);
+                }
+            } else {
+                let info = record.info();
+                if !info.tombstone()
+                    && (REST || self.cpr_allows_in_place(mode, address, info))
+                    // SAFETY: published record in the mutable region.
+                    && unsafe { ctx.put_atomic_ptr(record.value_ptr()) }
+                {
+                    return Attempt::Done(Status::Ok);
+                }
             }
         }
         self.upsert_append(
@@ -460,16 +485,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Ok(alloc) => alloc,
                 Err(status) => return Attempt::Done(status),
             };
-        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
-            Attempt::Done(Status::Ok)
-        } else {
-            self.record(new_address).set_invalid();
-            #[cfg(feature = "stats")]
-            {
-                *invalidations = invalidations.saturating_add(1);
+        if let Some(wal) = self.active_wal() {
+            let hash = ctx.key_hash();
+            let _stripe = wal.engine.lock_stripe(hash);
+            if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
+                let record = self.record(new_address);
+                // SAFETY: `record` was just allocated and remains epoch-protected.
+                let lsn =
+                    unsafe { wal.enqueue_upsert(version, record.key_ptr(), record.value_ptr()) };
+                return Attempt::WalSync(lsn);
             }
-            Attempt::Retry
+        } else if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
+            return Attempt::Done(Status::Ok);
         }
+        self.record(new_address).set_invalid();
+        #[cfg(feature = "stats")]
+        {
+            *invalidations = invalidations.saturating_add(1);
+        }
+        Attempt::Retry
     }
 
     #[inline(always)]
@@ -591,6 +625,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             ) {
                 Attempt::Done(status) => return Outcome::Done(status),
+                Attempt::WalSync(lsn) => {
+                    return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                }
                 Attempt::Disk(address, observed, marked) => {
                     return Outcome::Disk {
                         address,
@@ -676,8 +713,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } {
-            Ok(true) => Outcome::Done(Status::Ok),
-            Ok(false) => self.internal_rmw::<CREATE, ABORT, C>(
+            Ok(Some(wal_lsn)) => {
+                drop(_guard);
+                match wal_lsn {
+                    Some(lsn) => Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn)),
+                    None => Outcome::Done(Status::Ok),
+                }
+            }
+            Ok(None) => self.internal_rmw::<CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -702,11 +745,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         expected: Address,
         source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> Outcome {
+    ) -> (Outcome, Option<u64>) {
         let hash = ctx.key_hash();
         let slot = self.index.find_or_create(hash);
         if self.skip_read_cache(slot.entry.address()) != expected {
-            return Outcome::Done(Status::Aborted);
+            return (Outcome::Done(Status::Aborted), None);
         }
         let (gate, _guard) = if mode.phase == Phase::Rest {
             (Gate::Normal, LockGuard::none())
@@ -716,11 +759,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         match gate {
             Gate::Normal | Gate::ForceRcu => {}
-            Gate::Shift => return Outcome::Shift,
+            Gate::Shift => return (Outcome::Shift, None),
             Gate::RetryLater => {
-                return Outcome::RetryLater {
-                    marked: mode.holds_old,
-                };
+                return (
+                    Outcome::RetryLater {
+                        marked: mode.holds_old,
+                    },
+                    None,
+                );
             }
         }
         self.skip_and_invalidate(slot.entry.address(), ctx);
@@ -737,9 +783,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } {
-            Ok(true) => Outcome::Done(Status::Ok),
-            Ok(false) => Outcome::Done(Status::Aborted),
-            Err(status) => Outcome::Done(status),
+            Ok(Some(wal_lsn)) => (Outcome::Done(Status::Ok), wal_lsn),
+            Ok(None) => (Outcome::Done(Status::Aborted), None),
+            Err(status) => (Outcome::Done(status), None),
         }
     }
 
@@ -783,6 +829,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     /// Appends from an owned source that cannot be evicted by allocation.
+    /// Returns `Ok(Some(wal_lsn))` when published, or `Ok(None)` on CAS retry.
     #[allow(clippy::too_many_arguments)]
     unsafe fn publish_rmw<C: RmwContext<K, V>>(
         &self,
@@ -793,7 +840,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         version: u32,
         source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> Result<bool, Status> {
+    ) -> Result<Option<Option<u64>>, Status> {
         let value_size = source.map_or_else(
             || ctx.initial_value_size(),
             // SAFETY: caller guarantees `old` points to a complete, live `V`.
@@ -815,16 +862,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             record.publish(info);
         };
         guard.disarm();
-        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
-            Ok(true)
-        } else {
-            record.set_invalid();
-            #[cfg(feature = "stats")]
-            {
-                *invalidations = invalidations.saturating_add(1);
+        if let Some(wal) = self.active_wal() {
+            let hash = ctx.key_hash();
+            let _stripe = wal.engine.lock_stripe(hash);
+            if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
+                // SAFETY: `record` was just allocated and remains epoch-protected.
+                let lsn =
+                    unsafe { wal.enqueue_upsert(version, record.key_ptr(), record.value_ptr()) };
+                return Ok(Some(Some(lsn)));
             }
-            Ok(false)
+        } else if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
+            return Ok(Some(None));
         }
+        record.set_invalid();
+        #[cfg(feature = "stats")]
+        {
+            *invalidations = invalidations.saturating_add(1);
+        }
+        Ok(None)
     }
 
     #[inline(always)]
@@ -872,15 +927,38 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: published record protected by the session's epoch.
             if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
                 // Reuse the matching record instead of resolving its frame again.
-                let info = record.info();
-                if address >= read_only
-                    && gate == Gate::Normal
-                    && !info.tombstone()
-                    && (REST || self.cpr_allows_in_place(mode, address, info))
-                    // SAFETY: published record in the mutable region.
-                    && unsafe { ctx.rmw_atomic_ptr(record.value_ptr()) }
-                {
-                    return Attempt::Done(Status::Ok);
+                if address >= read_only && gate == Gate::Normal {
+                    if let Some(wal) = self.active_wal() {
+                        let _stripe = wal.engine.lock_stripe(hash);
+                        if self.skip_read_cache(slot.reload().entry.address()) != entry {
+                            return Attempt::Retry;
+                        }
+                        let info = record.info();
+                        if !info.tombstone()
+                            && (REST || self.cpr_allows_in_place(mode, address, info))
+                            // SAFETY: published record in the mutable region.
+                            && unsafe { ctx.rmw_atomic_ptr(record.value_ptr()) }
+                        {
+                            // SAFETY: record stays protected by the session's epoch.
+                            let lsn = unsafe {
+                                wal.enqueue_upsert(
+                                    mode.version,
+                                    record.key_ptr(),
+                                    record.value_ptr(),
+                                )
+                            };
+                            return Attempt::WalSync(lsn);
+                        }
+                    } else {
+                        let info = record.info();
+                        if !info.tombstone()
+                            && (REST || self.cpr_allows_in_place(mode, address, info))
+                            // SAFETY: published record in the mutable region.
+                            && unsafe { ctx.rmw_atomic_ptr(record.value_ptr()) }
+                        {
+                            return Attempt::Done(Status::Ok);
+                        }
+                    }
                 }
                 break;
             }
@@ -910,6 +988,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             ctx,
             slot,
             RecordInfo::new(entry, mode.version, false),
+            mode.version,
             address,
             head,
             #[cfg(feature = "stats")]
@@ -928,6 +1007,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         ctx: &mut C,
         slot: Slot<'_>,
         info: RecordInfo,
+        version: u32,
         address: Address,
         head: Address,
         #[cfg(feature = "stats")] invalidations: &mut u32,
@@ -979,16 +1059,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             record.publish(info);
         };
         guard.disarm();
-        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
-            Attempt::Done(Status::Ok)
-        } else {
-            record.set_invalid();
-            #[cfg(feature = "stats")]
-            {
-                *invalidations = invalidations.saturating_add(1);
+        if let Some(wal) = self.active_wal() {
+            let hash = ctx.key_hash();
+            let _stripe = wal.engine.lock_stripe(hash);
+            if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
+                // SAFETY: `record` was just allocated and remains epoch-protected.
+                let lsn =
+                    unsafe { wal.enqueue_upsert(version, record.key_ptr(), record.value_ptr()) };
+                return Attempt::WalSync(lsn);
             }
-            Attempt::Retry
+        } else if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
+            return Attempt::Done(Status::Ok);
         }
+        record.set_invalid();
+        #[cfg(feature = "stats")]
+        {
+            *invalidations = invalidations.saturating_add(1);
+        }
+        Attempt::Retry
     }
 
     #[inline]
@@ -1030,17 +1118,41 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 && address >= read_only
                 && let Some(record) = record
             {
-                let info = record.info();
-                if mode.phase == Phase::Rest || self.cpr_allows_in_place(mode, address, info) {
-                    let previous = info.previous();
-                    record.set_tombstone();
-                    if !FORCE
-                        && slot.entry.address() == address
-                        && previous < self.hlog.begin.load()
-                    {
-                        let _ = slot.try_clear();
+                if let Some(wal) = self.active_wal() {
+                    let _stripe = wal.engine.lock_stripe(hash);
+                    if self.skip_read_cache(slot.reload().entry.address()) != entry {
+                        continue;
                     }
-                    return Outcome::Done(Status::Ok);
+                    let info = record.info();
+                    if mode.phase == Phase::Rest || self.cpr_allows_in_place(mode, address, info) {
+                        let previous = info.previous();
+                        record.set_tombstone();
+                        if !FORCE
+                            && slot.entry.address() == address
+                            && previous < self.hlog.begin.load()
+                        {
+                            let _ = slot.try_clear();
+                        }
+                        // SAFETY: record stays protected by the session's epoch.
+                        let lsn =
+                            unsafe { wal.enqueue_delete(mode.version, FORCE, record.key_ptr()) };
+                        drop(_stripe);
+                        drop(_guard);
+                        return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                    }
+                } else {
+                    let info = record.info();
+                    if mode.phase == Phase::Rest || self.cpr_allows_in_place(mode, address, info) {
+                        let previous = info.previous();
+                        record.set_tombstone();
+                        if !FORCE
+                            && slot.entry.address() == address
+                            && previous < self.hlog.begin.load()
+                        {
+                            let _ = slot.try_clear();
+                        }
+                        return Outcome::Done(Status::Ok);
+                    }
                 }
             }
             if !FORCE && address < self.hlog.begin.load() {
@@ -1059,7 +1171,16 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_tombstone(info, ctx, value_size) };
             guard.disarm();
-            if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
+            if let Some(wal) = self.active_wal() {
+                let _stripe = wal.engine.lock_stripe(hash);
+                if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
+                    // SAFETY: `record` was just allocated and remains epoch-protected.
+                    let lsn = unsafe { wal.enqueue_delete(mode.version, FORCE, record.key_ptr()) };
+                    drop(_stripe);
+                    drop(_guard);
+                    return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                }
+            } else if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
                 return Outcome::Done(Status::Ok);
             }
             record.set_invalid();

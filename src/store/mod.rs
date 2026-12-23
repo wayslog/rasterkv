@@ -23,10 +23,12 @@ pub mod session;
 pub mod state;
 pub(crate) mod tier_seam;
 pub mod toml_config;
+pub(crate) mod wal_hook;
 
 pub use crate::common::epoch::{
     EpochDiagnostics, LaggingSession, MAX_CONFIGURABLE_SLOTS, MAX_SLOTS,
 };
+pub use crate::wal::{WalConfig, WalRecoverySummary};
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
 pub use checkpoint_dirs::CheckpointDirs;
 pub use compact::CompactionResult;
@@ -127,9 +129,11 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// tier-owned truncation).
     pub(in crate::store) pending_truncate_begin: AtomicAddress,
     /// `(index_token, version, log_begin_address)` of the latest completed index
-    /// checkpoint, used to advance `checkpoint_floor` when a paired
-    /// `checkpoint_hybrid_log` commits.
+    /// checkpoint, used to advance `checkpoint_floor` and WAL manifest when a
+    /// paired `checkpoint_hybrid_log` commits.
     pub(in crate::store) last_index_checkpoint: std::sync::Mutex<Option<(Guid, u32, Address)>>,
+    /// Optional Group-Commit Write-Ahead Log attached at `open_with_wal` time.
+    pub(in crate::store) wal: std::sync::OnceLock<Arc<wal_hook::StoreWal<K, V>>>,
     /// Fast-path flag indicating whether `refresh_callback` is installed.
     pub(in crate::store) has_refresh_callback: std::sync::atomic::AtomicBool,
     /// When `Some(table_size)`, this store's index is managed externally (i.e.
@@ -528,6 +532,24 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         bucket_format: IndexBucketFormat,
         external_index_buckets: Option<u64>,
     ) -> Self {
+        Self::with_options_and_bg(
+            config,
+            device,
+            read_cache,
+            bucket_format,
+            external_index_buckets,
+            true,
+        )
+    }
+
+    pub(in crate::store) fn with_options_and_bg(
+        config: StoreConfig,
+        device: Arc<dyn Device>,
+        read_cache: Option<ReadCacheConfig>,
+        bucket_format: IndexBucketFormat,
+        external_index_buckets: Option<u64>,
+        start_bg: bool,
+    ) -> Self {
         let () = Layout::<K, V>::ALIGN_OK;
         if let Some(policy) = config.auto_compaction {
             policy
@@ -559,8 +581,8 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let dirs = config.checkpoint_dir.map(|root| CheckpointDirs { root });
         let (initial_floor, initial_index_ckpt) = match (&dirs, external_index_buckets) {
             (Some(d), None) => {
-                let (floor, idx) = d.scan_committed_checkpoints();
-                (floor.unwrap_or(Address::MAX), idx)
+                let (pair, idx) = d.scan_committed_checkpoints();
+                (pair.map_or(Address::MAX, |(_, _, _, begin)| begin), idx)
             }
             _ => (Address::MAX, None),
         };
@@ -598,6 +620,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             checkpoint_floor: AtomicAddress::new(initial_floor),
             pending_truncate_begin: AtomicAddress::new(Address::new(0, 0)),
             last_index_checkpoint: std::sync::Mutex::new(initial_index_ckpt),
+            wal: std::sync::OnceLock::new(),
             has_refresh_callback: std::sync::atomic::AtomicBool::new(false),
             external_index_buckets,
             refresh_callback: std::sync::Mutex::new(None),
@@ -610,7 +633,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             background: std::sync::Mutex::new(None),
             auto_compaction_config,
         };
-        if auto_compaction_config.is_some() {
+        if start_bg && auto_compaction_config.is_some() {
             store.start_background_compaction();
         }
         store
@@ -983,15 +1006,18 @@ mod tests {
                         #[cfg(feature = "stats")]
                         &mut 0,
                     ),
-                    store.inner.insert_rmw_if_head(
-                        &slot,
-                        &mut op,
-                        mode,
-                        observed,
-                        Some(&disk_value),
-                        #[cfg(feature = "stats")]
-                        &mut 0,
-                    ),
+                    store
+                        .inner
+                        .insert_rmw_if_head(
+                            &slot,
+                            &mut op,
+                            mode,
+                            observed,
+                            Some(&disk_value),
+                            #[cfg(feature = "stats")]
+                            &mut 0,
+                        )
+                        .0,
                 ]
             }
         };

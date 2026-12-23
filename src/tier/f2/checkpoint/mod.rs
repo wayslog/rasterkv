@@ -141,6 +141,16 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// fresh/memory-hot stores, or after `recover()` succeeds) and stops cleanly
     /// on `Drop`.
     pub fn open(config: F2Config) -> io::Result<Self> {
+        let store = Self::open_without_bg(config)?;
+        if store.inner.ready
+            && (store.inner.hot_compaction.is_some() || store.inner.cold_compaction.is_some())
+        {
+            store.start_background_compaction();
+        }
+        Ok(store)
+    }
+
+    fn open_without_bg(config: F2Config) -> io::Result<Self> {
         config.validate()?;
         let effective_max_sessions = if config.max_sessions == 0 {
             MAX_SLOTS
@@ -203,13 +213,14 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 max_sessions: effective_max_sessions,
             },
         )?;
-        Ok(Self::finish_open(
+        Ok(Self::finish_open_with_bg(
             hot,
             cold,
             persistence,
             ready,
             hot_memory_only,
             &config,
+            false,
         ))
     }
 
@@ -305,6 +316,18 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         hot_memory_only: bool,
         config: &F2Config,
     ) -> Self {
+        Self::finish_open_with_bg(hot, cold, persistence, ready, hot_memory_only, config, true)
+    }
+
+    fn finish_open_with_bg(
+        hot: FasterKv<K, V>,
+        cold: ColdStore<K, V>,
+        persistence: Option<Persistence>,
+        ready: bool,
+        hot_memory_only: bool,
+        config: &F2Config,
+        start_bg: bool,
+    ) -> Self {
         let mut store = Self::new(hot, cold);
         {
             let core = store.core_mut();
@@ -320,7 +343,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 core.cold_budget.store(c.log_size_budget, Ordering::Relaxed);
             }
         }
-        if ready && (config.hot_compaction.is_some() || config.cold_compaction.is_some()) {
+        if start_bg
+            && ready
+            && (config.hot_compaction.is_some() || config.cold_compaction.is_some())
+        {
             store.start_background_compaction();
         }
         store
@@ -670,6 +696,121 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     }
 }
 
+impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K, V> {
+    /// Opens a two-tier `F2Kv` store with the sidecar Group-Commit WAL enabled,
+    /// automatically discovering and recovering the latest joint checkpoint (if
+    /// any) and replaying all post-checkpoint committed WAL records into the hot
+    /// tier so zero acknowledged writes are lost across crashes or power loss (`RPO = 0`).
+    ///
+    /// Custom `Key` and `Value` types used without WAL do **not** need to
+    /// implement [`crate::types::WalCodec`].
+    pub fn open_with_wal(
+        config: F2Config,
+        wal_config: crate::wal::WalConfig,
+    ) -> io::Result<(Self, crate::wal::WalRecoverySummary)> {
+        use crate::codec::wire::invalid;
+        use crate::store::wal_hook::status_to_io_error;
+        use crate::types::wal_codec::{WalReplayDelete, WalReplayUpsert};
+        use crate::wal::{WalEngine, WalOpKind, WalRecoverySummary};
+
+        config.validate()?;
+        wal_config.validate()?;
+        let wal_dir = if let Some(dir) = &wal_config.dir {
+            dir.clone()
+        } else if !config.root.as_os_str().is_empty() {
+            config.root.join("wal")
+        } else if !config.hot_dir.as_os_str().is_empty() {
+            config.hot_dir.join("wal")
+        } else if !config.cold_dir.as_os_str().is_empty() {
+            config.cold_dir.join("wal")
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WalConfig::dir or F2Config::root/hot_dir/cold_dir is required to enable WAL",
+            ));
+        };
+
+        let mut wal_state = WalEngine::open(wal_dir, &wal_config)?;
+        let mut store = Self::open_without_bg(config)?;
+
+        let (recovered_tok, committed_hot_ver, skip_lsn) = if store.inner.hot_memory_only {
+            (None, None, 0)
+        } else {
+            match store.latest_checkpoint() {
+                Ok(tok) => {
+                    store
+                        .core_mut()
+                        .recover_inner(tok)
+                        .map_err(|s| status_to_io_error(s, "F2Kv checkpoint recovery failed"))?;
+                    let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
+                    let cut_lsn = wal_state
+                        .manifest_checkpoint
+                        .filter(|m| m.log_token == tok && m.committed_version == hot_ver)
+                        .map_or(0, |m| m.cut_lsn);
+                    (Some(tok), Some(hot_ver), cut_lsn)
+                }
+                Err(Status::NotFound) => (None, None, 0),
+                Err(status) => {
+                    return Err(status_to_io_error(
+                        status,
+                        "F2Kv latest checkpoint discovery failed",
+                    ));
+                }
+            }
+        };
+
+        let replayed_records = {
+            let mut session = store.start_session();
+            let count = wal_state.replay(committed_hot_ver, skip_lsn, |rec| match rec.kind {
+                WalOpKind::Upsert => {
+                    let mut ctx = WalReplayUpsert::<K, V>::new(rec.key, rec.value)
+                        .ok_or_else(|| invalid("corrupt WAL upsert key/value payload"))?;
+                    let mut status = session.upsert(&mut ctx, rec.lsn);
+                    if status == Status::Pending {
+                        session.complete_pending(true);
+                        status = Status::Ok;
+                    }
+                    if status != Status::Ok {
+                        return Err(status_to_io_error(status, "F2 WAL upsert replay failed"));
+                    }
+                    Ok(())
+                }
+                WalOpKind::Delete { .. } => {
+                    let ctx = WalReplayDelete::<K>::new(rec.key)
+                        .ok_or_else(|| invalid("corrupt WAL delete key payload"))?;
+                    let mut status = session.delete(&ctx, rec.lsn);
+                    if status == Status::Pending {
+                        session.complete_pending(true);
+                        status = Status::Ok;
+                    }
+                    if !matches!(status, Status::Ok | Status::NotFound) {
+                        return Err(status_to_io_error(status, "F2 WAL delete replay failed"));
+                    }
+                    Ok(())
+                }
+            })?;
+            session.complete_pending(true);
+            count
+        };
+
+        let engine = Arc::new(wal_state.engine);
+        let durable_lsn = engine.durable_lsn();
+        store.inner.hot.install_wal_engine(engine, false, true);
+        if store.inner.hot_compaction.is_some() || store.inner.cold_compaction.is_some() {
+            store.start_background_compaction();
+        }
+        Ok((
+            store,
+            WalRecoverySummary {
+                checkpoint_index_token: recovered_tok,
+                checkpoint_log_token: recovered_tok,
+                replayed_records,
+                durable_lsn,
+            },
+        ))
+    }
+}
+
 impl<K: Key, V: Value> F2KvCore<K, V> {
     fn checkpoint_inner(&mut self) -> Result<Guid, Status> {
         if !self.ready {
@@ -736,6 +877,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             dirs: [hot_dirs, cold_dirs, index_dirs],
             published: false,
         };
+        let wal_cut_lsn = self.hot.wal_assigned_lsn().unwrap_or(0);
         let hot_token = checkpoint_hot(&self.hot, token, extra_sessions.clone())?;
         let cold_token = self
             .cold
@@ -771,6 +913,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             previous: old.map(|catalog| catalog.current),
         };
         p.publish_checkpoint(&catalog, rollback)?;
+        let _ = self
+            .hot
+            .commit_wal_checkpoint(token, token, hot.version as u32, wal_cut_lsn);
         p.sessions
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
@@ -960,6 +1105,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             entries: session_snapshot.merge(std::iter::empty()).priority_ordered,
             max_total: session_snapshot.max_completed,
         };
+        let wal_cut_lsn = self.hot.wal_assigned_lsn().unwrap_or(0);
         let core_cb = self.clone();
         let hot_token = self.hot.run_cpr_checkpoint_blocking_with_token(
             Some(joint_token),
@@ -1112,6 +1258,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             previous: old.map(|catalog| catalog.current),
         };
         p.publish_checkpoint(&catalog, rollback)?;
+        let _ = self.hot.commit_wal_checkpoint(
+            joint_token,
+            joint_token,
+            hot_component.version as u32,
+            wal_cut_lsn,
+        );
         p.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
