@@ -3,21 +3,149 @@
 
 use super::WalConfig;
 use super::frame::{
-    FrameScan, SEGMENT_HEADER_BYTES, SegmentHeaderDecode, WalOpKind, WalRecordRef,
-    append_record_frame, decode_next_frame, decode_segment_header, encode_segment_header,
+    FrameScan, MIN_RECORD_FRAME_BYTES, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES,
+    SEGMENT_HEADER_BYTES, SegmentHeaderDecode, WalOpKind, WalRecordRef, append_record_frame,
+    decode_next_frame, decode_segment_header, encode_segment_header,
 };
 use super::manifest::{WalCheckpointRef, WalManifest};
 use crate::codec::wire::invalid;
 use crate::device::segment_cache::sync_dir;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 const STRIPE_COUNT: usize = 256;
 const SEGMENT_PREFIX: &str = "wal.";
 const SEGMENT_SUFFIX: &str = ".log";
+const STREAM_BUF_BYTES: usize = 64 * 1024;
+
+/// Creates `dir` (and any missing ancestor directories) and durably syncs every
+/// newly created directory along with the existing parent directory that links
+/// them into the filesystem, so newly acknowledged WAL writes cannot lose their
+/// directory entries on power loss.
+fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut created = Vec::new();
+    let mut cursor = Some(dir);
+    let mut existing_parent = None;
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() {
+            existing_parent = Some(Path::new("."));
+            break;
+        }
+        if path.exists() {
+            existing_parent = Some(path);
+            break;
+        }
+        created.push(path);
+        cursor = path.parent();
+    }
+    fs::create_dir_all(dir)?;
+    for path in created {
+        sync_dir(path)?;
+    }
+    if let Some(parent) = existing_parent {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn stream_is_all_zero(reader: &mut impl Read) -> io::Result<bool> {
+    let mut scratch = [0u8; 8192];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if scratch[..n].iter().any(|&b| b != 0) {
+                    return Ok(false);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_segment_header_stream(file: &mut File) -> io::Result<SegmentHeaderDecode> {
+    let mut hdr = [0u8; SEGMENT_HEADER_BYTES];
+    let n = read_up_to(file, &mut hdr)?;
+    Ok(decode_segment_header(&hdr[..n]))
+}
+
+/// Streams and validates the next WAL record frame from `reader` at `offset`
+/// within `[SEGMENT_HEADER_BYTES, limit)` using a single reusable `frame_buf`,
+/// keeping recovery memory strictly bounded regardless of total WAL size.
+fn read_next_frame_stream<'a>(
+    reader: &mut BufReader<File>,
+    offset: u64,
+    limit: u64,
+    frame_buf: &'a mut Vec<u8>,
+) -> io::Result<FrameScan<'a>> {
+    let remaining = limit - offset;
+    if remaining == 0 {
+        return Ok(FrameScan::ZeroTail);
+    }
+    let mut first = [0u8; 4];
+    let first_len = remaining.min(4) as usize;
+    reader.read_exact(&mut first[..first_len])?;
+    if first[..first_len].iter().all(|&b| b == 0) {
+        if first_len < 4 || remaining == 4 {
+            return Ok(FrameScan::ZeroTail);
+        }
+        return if stream_is_all_zero(&mut reader.by_ref().take(remaining - 4))? {
+            Ok(FrameScan::ZeroTail)
+        } else {
+            Ok(FrameScan::InvalidTail(
+                "non-zero bytes after zero WAL frame header",
+            ))
+        };
+    }
+    if first_len < 4 {
+        return Ok(FrameScan::InvalidTail("truncated WAL frame tag"));
+    }
+    if remaining < MIN_RECORD_FRAME_BYTES as u64 {
+        return Ok(FrameScan::InvalidTail("truncated WAL record header"));
+    }
+    frame_buf.clear();
+    frame_buf.resize(RECORD_HEADER_BYTES, 0);
+    frame_buf[0..4].copy_from_slice(&first);
+    reader.read_exact(&mut frame_buf[4..RECORD_HEADER_BYTES])?;
+
+    let key_len = u32::from_le_bytes(frame_buf[16..20].try_into().expect("4B")) as usize;
+    let val_len = u32::from_le_bytes(frame_buf[20..24].try_into().expect("4B")) as usize;
+    let Some(frame_bytes) = RECORD_HEADER_BYTES
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(val_len))
+        .and_then(|n| n.checked_add(RECORD_TRAILER_BYTES))
+    else {
+        return Ok(FrameScan::InvalidTail("WAL frame total length overflow"));
+    };
+    if frame_bytes as u64 > remaining {
+        return Ok(FrameScan::InvalidTail(
+            "truncated WAL record payload or trailer",
+        ));
+    }
+    frame_buf.resize(frame_bytes, 0);
+    reader.read_exact(&mut frame_buf[RECORD_HEADER_BYTES..frame_bytes])?;
+    Ok(decode_next_frame(frame_buf))
+}
 
 #[inline]
 fn segment_file_name(seq: u64) -> String {
@@ -66,8 +194,9 @@ struct BatchState {
     pending_max_lsn: u64,
     flushing: bool,
     durable_lsn: u64,
-    failed_lsn: u64,
-    failed_kind: io::ErrorKind,
+    /// Latched on the first WAL write/sync failure so subsequent higher-LSN
+    /// batches can never be acknowledged across an LSN gap on disk.
+    fatal_err: Option<io::ErrorKind>,
 }
 
 struct ActiveSegment {
@@ -234,17 +363,23 @@ impl WriterIo {
     }
 }
 
+struct ValidatedSegment {
+    path: PathBuf,
+    valid_end: u64,
+}
+
 pub(crate) struct WalOpenState {
     pub(crate) engine: WalEngine,
     pub(crate) manifest_checkpoint: Option<WalCheckpointRef>,
-    /// Raw segment files (`seq >= min_kept_segment`) validated and repaired on open,
-    /// ready for post-checkpoint replay.
-    segments_to_replay: Vec<(u64, Vec<u8>)>,
+    /// Metadata for validated segments (`seq >= min_kept_segment`) replayed in
+    /// bounded-memory streaming fashion without loading all WAL bytes into RAM.
+    segments_to_replay: Vec<ValidatedSegment>,
 }
 
 impl WalOpenState {
-    /// Replays all validated WAL frames whose `lsn > skip_up_to_lsn` AND
-    /// (if `committed_version` is `Some(v)`) `(op_version.wrapping_sub(v) as i32) > 0`.
+    /// Streams and replays all validated WAL frames whose `lsn > skip_up_to_lsn`
+    /// AND (if `committed_version` is `Some(v)`)
+    /// `(op_version.wrapping_sub(v) as i32) > 0`.
     pub(crate) fn replay<F>(
         &mut self,
         committed_version: Option<u32>,
@@ -255,16 +390,23 @@ impl WalOpenState {
         F: FnMut(WalRecordRef<'_>) -> io::Result<()>,
     {
         let segments = std::mem::take(&mut self.segments_to_replay);
+        let mut frame_buf = Vec::new();
         let mut replayed = 0u64;
-        for (_seq, bytes) in &segments {
-            let mut offset = SEGMENT_HEADER_BYTES;
-            while offset < bytes.len() {
-                match decode_next_frame(&bytes[offset..]) {
+        for seg in segments {
+            if seg.valid_end <= SEGMENT_HEADER_BYTES as u64 {
+                continue;
+            }
+            let mut file = File::open(&seg.path)?;
+            file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES as u64))?;
+            let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
+            let mut offset = SEGMENT_HEADER_BYTES as u64;
+            while offset < seg.valid_end {
+                match read_next_frame_stream(&mut reader, offset, seg.valid_end, &mut frame_buf)? {
                     FrameScan::Record {
                         record,
                         frame_bytes,
                     } => {
-                        offset += frame_bytes;
+                        offset += frame_bytes as u64;
                         let in_checkpoint = committed_version
                             .is_some_and(|v| (record.op_version.wrapping_sub(v) as i32) <= 0);
                         if record.lsn <= skip_up_to_lsn || in_checkpoint {
@@ -290,12 +432,13 @@ pub(crate) struct WalEngine {
 }
 
 impl WalEngine {
-    /// Opens `<dir>`, validates the manifest and existing WAL segments, repairs
-    /// any torn un-synced power-loss tail on the final segment, and prepares an
+    /// Opens `<dir>`, durably creates missing WAL directory entries, validates
+    /// the manifest and existing WAL segments in bounded memory, repairs any
+    /// torn un-synced power-loss tail on the final segment, and prepares an
     /// active segment cursor for subsequent group-commit appends.
     pub(crate) fn open(dir: PathBuf, config: &WalConfig) -> io::Result<WalOpenState> {
         config.validate()?;
-        fs::create_dir_all(&dir)?;
+        create_dir_all_durable(&dir)?;
         let manifest = WalManifest::read_optional(&dir)?.unwrap_or_default();
         let all_segments = list_wal_segments(&dir)?;
 
@@ -311,13 +454,13 @@ impl WalEngine {
         // If the final segment has an unwritten or torn header (crash mid-rotation
         // before any record in that segment was synced), remove it cleanly.
         if let Some((_last_seq, last_path)) = kept_segments.last() {
-            let bytes = fs::read(last_path)?;
-            match decode_segment_header(&bytes) {
+            let mut file = File::open(last_path)?;
+            match read_segment_header_stream(&mut file)? {
                 SegmentHeaderDecode::Valid(_) => {}
                 SegmentHeaderDecode::UnwrittenZero | SegmentHeaderDecode::Corrupt(_)
-                    if bytes.len() <= SEGMENT_HEADER_BYTES
-                        || bytes[SEGMENT_HEADER_BYTES..].iter().all(|&b| b == 0) =>
+                    if stream_is_all_zero(&mut file)? =>
                 {
+                    drop(file);
                     fs::remove_file(last_path)?;
                     sync_dir(&dir)?;
                     kept_segments.pop();
@@ -335,6 +478,7 @@ impl WalEngine {
         let mut segments_to_replay = Vec::with_capacity(kept_segments.len());
         let mut active: Option<ActiveSegment> = None;
         let mut next_segment_seq = manifest.min_kept_segment;
+        let mut frame_buf = Vec::new();
 
         let total_kept = kept_segments.len();
         for (idx, (seq, path)) in kept_segments.into_iter().enumerate() {
@@ -344,8 +488,9 @@ impl WalEngine {
             }
             next_segment_seq = seq + 1;
 
-            let mut bytes = fs::read(&path)?;
-            match decode_segment_header(&bytes) {
+            let mut file = File::open(&path)?;
+            let file_len = file.metadata()?.len();
+            match read_segment_header_stream(&mut file)? {
                 SegmentHeaderDecode::Valid(header_seq) if header_seq == seq => {}
                 SegmentHeaderDecode::Valid(_) => {
                     return Err(invalid("WAL segment sequence number mismatch"));
@@ -356,10 +501,12 @@ impl WalEngine {
                 SegmentHeaderDecode::Corrupt(err) => return Err(err),
             }
 
-            let mut offset = SEGMENT_HEADER_BYTES;
+            let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
+            let mut offset = SEGMENT_HEADER_BYTES as u64;
             let mut seg_first_lsn: Option<u64> = None;
-            while offset < bytes.len() {
-                match decode_next_frame(&bytes[offset..]) {
+            let mut had_nonzero_tail = false;
+            while offset < file_len {
+                match read_next_frame_stream(&mut reader, offset, file_len, &mut frame_buf)? {
                     FrameScan::Record {
                         record,
                         frame_bytes,
@@ -369,6 +516,7 @@ impl WalEngine {
                         {
                             if is_last {
                                 // Out-of-order / stale sector beyond the synced prefix.
+                                had_nonzero_tail = true;
                                 break;
                             }
                             return Err(invalid("non-contiguous LSN in interior WAL segment"));
@@ -376,7 +524,7 @@ impl WalEngine {
                         prev_lsn = Some(record.lsn);
                         highest_lsn = highest_lsn.max(record.lsn);
                         seg_first_lsn.get_or_insert(record.lsn);
-                        offset += frame_bytes;
+                        offset += frame_bytes as u64;
                     }
                     FrameScan::ZeroTail => break,
                     FrameScan::InvalidTail(reason) => {
@@ -384,10 +532,12 @@ impl WalEngine {
                             return Err(invalid(reason));
                         }
                         // Torn un-synced batch at the tail of the active segment.
+                        had_nonzero_tail = true;
                         break;
                     }
                 }
             }
+            drop(reader);
 
             if let Some(first) = seg_first_lsn {
                 segment_first_lsns.insert(seq, first);
@@ -397,29 +547,27 @@ impl WalEngine {
                 // Repair any torn bytes beyond `offset` and keep this segment open
                 // for subsequent appends if space remains.
                 let file = OpenOptions::new().read(true).write(true).open(&path)?;
-                let orig_len = bytes.len() as u64;
-                if (offset as u64) < orig_len {
-                    let had_nonzero_tail = bytes[offset..].iter().any(|&b| b != 0);
-                    if had_nonzero_tail {
-                        file.set_len(offset as u64)?;
-                        if config.pre_allocate && config.segment_bytes > offset as u64 {
-                            file.set_len(config.segment_bytes)?;
-                        }
-                        file.sync_all()?;
+                if offset < file_len && had_nonzero_tail {
+                    file.set_len(offset)?;
+                    if config.pre_allocate && config.segment_bytes > offset {
+                        file.set_len(config.segment_bytes)?;
                     }
-                    bytes.truncate(offset);
+                    file.sync_all()?;
                 }
                 let allocated_len = file.metadata()?.len();
                 active = Some(ActiveSegment {
                     seq,
                     file,
-                    write_offset: offset as u64,
+                    write_offset: offset,
                     allocated_len,
                 });
-            } else {
-                bytes.truncate(offset);
             }
-            segments_to_replay.push((seq, bytes));
+            if offset > SEGMENT_HEADER_BYTES as u64 {
+                segments_to_replay.push(ValidatedSegment {
+                    path,
+                    valid_end: offset,
+                });
+            }
         }
 
         let stripes = (0..STRIPE_COUNT)
@@ -437,8 +585,7 @@ impl WalEngine {
                 pending_max_lsn: highest_lsn,
                 flushing: false,
                 durable_lsn: highest_lsn,
-                failed_lsn: 0,
-                failed_kind: io::ErrorKind::Other,
+                fatal_err: None,
             }),
             cv: Condvar::new(),
             io: Mutex::new(WriterIo {
@@ -497,6 +644,9 @@ impl WalEngine {
         let mut state = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
         let lsn = state.next_lsn;
         state.next_lsn = lsn + 1;
+        if state.fatal_err.is_some() {
+            return lsn;
+        }
         if state.pending_buf.is_empty() {
             state.pending_first_lsn = lsn;
         }
@@ -514,14 +664,18 @@ impl WalEngine {
 
     /// Blocks until `target_lsn` has been durably written and `fdatasync`'d (`sync_data`),
     /// coalescing concurrent callers via Leader-Follower batch commits.
+    ///
+    /// Once any WAL write or sync fails, the engine latches `fatal_err` and rejects
+    /// all unpersisted and subsequent writes so an LSN gap can never be committed
+    /// onto disk.
     pub(crate) fn wait_durable(&self, target_lsn: u64) -> io::Result<()> {
         let mut state = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if state.durable_lsn >= target_lsn {
                 return Ok(());
             }
-            if state.failed_lsn >= target_lsn {
-                return Err(io::Error::from(state.failed_kind));
+            if let Some(kind) = state.fatal_err {
+                return Err(io::Error::from(kind));
             }
             if !state.flushing {
                 state.flushing = true;
@@ -545,6 +699,8 @@ impl WalEngine {
                                 .batch
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner);
+                            st.fatal_err.get_or_insert(io::ErrorKind::Other);
+                            st.pending_buf.clear();
                             st.flushing = false;
                             self.engine.cv.notify_all();
                         }
@@ -576,15 +732,11 @@ impl WalEngine {
                         self.cv.notify_all();
                     }
                     Err(err) => {
-                        let kind = err.kind();
-                        if batch_lsn > state.failed_lsn {
-                            state.failed_lsn = batch_lsn;
-                            state.failed_kind = kind;
-                        }
+                        state.fatal_err.get_or_insert(err.kind());
+                        state.pending_buf.clear();
+                        state.pending_first_lsn = 0;
                         self.cv.notify_all();
-                        if target_lsn <= batch_lsn {
-                            return Err(err);
-                        }
+                        return Err(err);
                     }
                 }
             } else {
@@ -596,6 +748,12 @@ impl WalEngine {
     /// Flushes any buffered WAL frames and updates `<wal_dir>/manifest`, pruning
     /// obsolete WAL segment files older than `ckpt.cut_lsn`.
     pub(crate) fn commit_checkpoint(&self, ckpt: WalCheckpointRef) -> io::Result<()> {
+        {
+            let state = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(kind) = state.fatal_err {
+                return Err(io::Error::from(kind));
+            }
+        }
         let assigned = self.assigned_lsn();
         if assigned > 0 {
             self.wait_durable(assigned)?;
@@ -813,6 +971,23 @@ mod tests {
             .u64(0)
             .into_checked_bytes();
         assert!(WalManifest::decode_bytes(&null_guid).is_err());
+        let null_log_guid = Encoder::new(MAGIC)
+            .u64(1)
+            .u64(0)
+            .u64(1)
+            .u128(Guid::new().0)
+            .u128(0)
+            .u64(1)
+            .u64(0)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&null_log_guid).is_err());
+        let trailing_bytes = Encoder::new(MAGIC)
+            .u64(1)
+            .u64(0)
+            .u64(0)
+            .u64(0xDEAD)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trailing_bytes).is_err());
         let big_cpr_ver = Encoder::new(MAGIC)
             .u64(1)
             .u64(0)
@@ -1139,8 +1314,10 @@ mod tests {
                 .unwrap();
 
             // Block the next segment rotation by pre-creating its target filename as a directory.
+            let durable_before = opened.engine.durable_lsn();
             let next_seq = opened.engine.io.lock().unwrap().next_segment_seq;
-            fs::create_dir_all(dir.join(segment_file_name(next_seq))).unwrap();
+            let blocker = dir.join(segment_file_name(next_seq));
+            fs::create_dir_all(&blocker).unwrap();
             let failing_lsn = opened.engine.enqueue_record(
                 4,
                 WalOpKind::Upsert,
@@ -1148,8 +1325,85 @@ mod tests {
                 |b| b.extend_from_slice(&[0xEE; 64 * 1024]),
             );
             assert!(opened.engine.wait_durable(failing_lsn).is_err());
-            // Subsequent wait for the already-failed LSN returns immediately via `failed_lsn >= target_lsn`.
+            // Subsequent wait for the already-failed LSN returns immediately via latched `fatal_err`.
             assert!(opened.engine.wait_durable(failing_lsn).is_err());
+            // Remove the blocker (simulating transient I/O recovery): higher LSNs MUST STILL
+            // fail rather than committing across an LSN gap on disk!
+            fs::remove_dir(&blocker).unwrap();
+            let later_lsn = opened.engine.enqueue_record(
+                4,
+                WalOpKind::Upsert,
+                |b| b.extend_from_slice(&43u64.to_le_bytes()),
+                |b| b.extend_from_slice(&43u64.to_le_bytes()),
+            );
+            assert!(later_lsn > failing_lsn);
+            assert!(opened.engine.wait_durable(later_lsn).is_err());
+            assert_eq!(opened.engine.durable_lsn(), durable_before);
+            assert!(
+                opened
+                    .engine
+                    .commit_checkpoint(WalCheckpointRef {
+                        index_token: Guid::new(),
+                        log_token: Guid::new(),
+                        committed_version: 4,
+                        cut_lsn: durable_before,
+                    })
+                    .is_err()
+            );
+            // Already-durable LSNs prior to the failure still observe `Ok(())`.
+            assert!(opened.engine.wait_durable(durable_before).is_ok());
+            drop(opened);
+
+            // Reopening after the failed batch recovers cleanly up to `durable_before` with no gap.
+            let reopened = WalEngine::open(dir.clone(), &cfg).unwrap();
+            assert_eq!(reopened.engine.durable_lsn(), durable_before);
+        }
+
+        // Durable creation of multi-level nested WAL directories + streaming tail edge cases
+        // (short zero tail, non-zero short tail, truncated header, zero header + non-zero tail).
+        {
+            let nested = dir.join("nested").join("lvl1").join("wal");
+            let nested_cfg = WalConfig {
+                dir: Some(nested.clone()),
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            };
+            let opened = WalEngine::open(nested.clone(), &nested_cfg).unwrap();
+            let lsn = opened.engine.enqueue_record(
+                1,
+                WalOpKind::Upsert,
+                |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                |b| b.extend_from_slice(&9u64.to_le_bytes()),
+            );
+            opened.engine.wait_durable(lsn).unwrap();
+            drop(opened);
+
+            // File path colliding with a WAL directory must fail `create_dir_all_durable`.
+            let file_blocker = dir.join("not-a-dir");
+            fs::write(&file_blocker, b"file").unwrap();
+            assert!(create_dir_all_durable(&file_blocker).is_err());
+
+            let seg_path = list_wal_segments(&nested).unwrap()[0].1.clone();
+            let valid_bytes = fs::read(&seg_path).unwrap();
+            // Include a frame header claiming a payload longer than the remaining file bytes.
+            let mut truncated_payload = vec![0u8; RECORD_HEADER_BYTES + 12];
+            truncated_payload[0..4].copy_from_slice(&(0x0152_574Cu32).to_le_bytes());
+            truncated_payload[8..16].copy_from_slice(&2u64.to_le_bytes());
+            truncated_payload[16..20].copy_from_slice(&500u32.to_le_bytes());
+            for suffix in [
+                vec![0u8, 0u8],
+                vec![0u8, 0u8, 0u8, 0u8],
+                vec![0u8, 0u8, 0u8, 0u8, 0x01],
+                vec![0x01, 0x02],
+                vec![0x4C, 0x57, 0x52, 0x01, 0x00, 0x00],
+                truncated_payload,
+            ] {
+                let mut mutated = valid_bytes.clone();
+                mutated.extend_from_slice(&suffix);
+                fs::write(&seg_path, &mutated).unwrap();
+                let mut reopened = WalEngine::open(nested.clone(), &nested_cfg).unwrap();
+                assert_eq!(reopened.replay(None, 0, |_| Ok(())).unwrap(), 1);
+            }
         }
 
         fs::remove_dir_all(dir).unwrap();

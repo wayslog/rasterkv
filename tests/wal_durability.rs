@@ -1156,6 +1156,128 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
         Err(err) => err,
     };
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 4. End-to-end WAL write failure latches fatal error on `FasterKv` and `F2Kv` so transient
+    //    I/O recovery can never acknowledge higher-LSN writes across an LSN gap.
+    let fail_dir = dir.0.join("wal-io-fail");
+    let fail_wal = fail_dir.join("nested").join("wal");
+    let fail_wal_cfg = WalConfig {
+        dir: Some(fail_wal.clone()),
+        segment_bytes: 64 * 1024,
+        pre_allocate: false,
+    };
+    let fail_store_cfg = || StoreConfig {
+        index_buckets: 64,
+        filepath: Some(fail_dir.clone()),
+        checkpoint_dir: Some(fail_dir.clone()),
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    };
+    {
+        let (store, _) = FasterKv::<SpanByteKey, SpanByte>::open_with_wal(
+            fail_store_cfg(),
+            fail_wal_cfg.clone(),
+        )
+        .unwrap();
+        let mut s = store.start_session();
+        // Fill segment 0 close to 64 KiB so the next write rotates to segment 1.
+        for i in 0..31u64 {
+            let k = format!("ok-{i:02}");
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(k.as_bytes(), [0xAB; 2048]),
+                    i + 1
+                ),
+                Status::Ok
+            );
+        }
+        let durable_before = store.wal_durable_lsn().unwrap();
+        // Pre-create `wal.0000000000000001.log` as a directory to force rotation failure.
+        let blocker = fail_wal.join("wal.0000000000000001.log");
+        fs::create_dir_all(&blocker).unwrap();
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"fails-rotation", [0xCD; 2048]),
+                100
+            ),
+            Status::IoError
+        );
+        // Even after removing the directory (simulated transient I/O recovery), subsequent writes
+        // must remain rejected so no LSN gap is ever acknowledged on disk.
+        fs::remove_dir(&blocker).unwrap();
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"must-still-fail", [0xEF; 16]),
+                101
+            ),
+            Status::IoError
+        );
+        assert_eq!(store.wal_durable_lsn(), Some(durable_before));
+    }
+    // Reopening recovers all 31 acknowledged writes with zero loss and no LSN gap.
+    {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(fail_store_cfg(), fail_wal_cfg)
+                .unwrap();
+        assert_eq!(summary.replayed_records, 31);
+        let mut s = store.start_session();
+        let mut rd = BytesRead::<SpanByte>::new(b"ok-29");
+        assert_eq!(s.read(&mut rd, 1), Status::Ok);
+        assert_eq!(rd.bytes(), Some([0xAB; 2048].as_slice()));
+        let mut rd_missing = BytesRead::<SpanByte>::new(b"must-still-fail");
+        assert_eq!(s.read(&mut rd_missing, 2), Status::NotFound);
+
+        // Exercise WAL in-place fallback (`SpanByte` upsert over existing mutable record)
+        // and WAL in-place mutable tombstone delete (`wal_in_place_delete`).
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"ok-29", b"overwritten"),
+                3
+            ),
+            Status::Ok
+        );
+        assert_eq!(s.delete(&BytesDelete::new(b"ok-29"), 4), Status::Ok);
+    }
+
+    // 5. Exercise `F2Kv::open_with_wal` root-less `hot_dir`/`cold_dir` WAL resolution,
+    //    background compaction startup, and corrupt catalog discovery error propagation.
+    {
+        let mut f2_hot_wal = F2Config::new(dir.0.join("f2-hot-wal"));
+        f2_hot_wal.root = PathBuf::new();
+        f2_hot_wal.hot_index_buckets = 64;
+        f2_hot_wal.cold_index_buckets = 64;
+        f2_hot_wal.hot_compaction = Some(AutoCompactionConfig::with_budget(64 << 20));
+        let (f2, _) =
+            F2Kv::<u64, u64>::open_with_wal(f2_hot_wal.clone(), WalConfig::default()).unwrap();
+        assert!(f2.wal_enabled());
+        drop(f2);
+
+        let mut f2_cold_wal = F2Config::new(dir.0.join("f2-cold-wal"));
+        f2_cold_wal.root = PathBuf::new();
+        f2_cold_wal.hot_dir = PathBuf::new();
+        f2_cold_wal.hot_index_buckets = 64;
+        f2_cold_wal.cold_index_buckets = 64;
+        let (f2, _) = F2Kv::<u64, u64>::open_with_wal(f2_cold_wal, WalConfig::default()).unwrap();
+        assert!(f2.wal_enabled());
+        drop(f2);
+
+        // Corrupt `f2-checkpoints` catalog triggers `Err(Status::Corruption)` in `open_with_wal`.
+        let bad_f2_root = dir.0.join("f2-corrupt-catalog");
+        fs::create_dir_all(bad_f2_root.join("f2-checkpoints")).unwrap();
+        fs::write(
+            bad_f2_root.join("f2-checkpoints").join("catalog-a.dat"),
+            b"corrupt",
+        )
+        .unwrap();
+        let mut bad_f2_cfg = F2Config::new(&bad_f2_root);
+        bad_f2_cfg.hot_index_buckets = 64;
+        bad_f2_cfg.cold_index_buckets = 64;
+        assert!(F2Kv::<u64, u64>::open_with_wal(bad_f2_cfg, WalConfig::default()).is_err());
+    }
 }
 
 #[derive(Clone)]

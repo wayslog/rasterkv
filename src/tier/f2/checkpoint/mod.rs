@@ -721,13 +721,8 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
             config.root.join("wal")
         } else if !config.hot_dir.as_os_str().is_empty() {
             config.hot_dir.join("wal")
-        } else if !config.cold_dir.as_os_str().is_empty() {
-            config.cold_dir.join("wal")
         } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WalConfig::dir or F2Config::root/hot_dir/cold_dir is required to enable WAL",
-            ));
+            config.cold_dir.join("wal")
         };
 
         let mut wal_state = WalEngine::open(wal_dir, &wal_config)?;
@@ -765,11 +760,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
                 WalOpKind::Upsert => {
                     let mut ctx = WalReplayUpsert::<K, V>::new(rec.key, rec.value)
                         .ok_or_else(|| invalid("corrupt WAL upsert key/value payload"))?;
-                    let mut status = session.upsert(&mut ctx, rec.lsn);
-                    if status == Status::Pending {
-                        session.complete_pending(true);
-                        status = Status::Ok;
-                    }
+                    let status = session.upsert(&mut ctx, rec.lsn);
                     if status != Status::Ok {
                         return Err(status_to_io_error(status, "F2 WAL upsert replay failed"));
                     }
@@ -778,11 +769,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
                 WalOpKind::Delete { .. } => {
                     let ctx = WalReplayDelete::<K>::new(rec.key)
                         .ok_or_else(|| invalid("corrupt WAL delete key payload"))?;
-                    let mut status = session.delete(&ctx, rec.lsn);
-                    if status == Status::Pending {
-                        session.complete_pending(true);
-                        status = Status::Ok;
-                    }
+                    let status = session.delete(&ctx, rec.lsn);
                     if !matches!(status, Status::Ok | Status::NotFound) {
                         return Err(status_to_io_error(status, "F2 WAL delete replay failed"));
                     }

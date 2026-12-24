@@ -20,7 +20,8 @@
 - WAL 独立存放在用户配置的 `<wal_dir>/` 下（不改动任何 `log.log0..N`、`index-checkpoints/`、`cpr-checkpoints/` 或 `f2-checkpoints/` 文件格式）：
   - `manifest`（魔数 `"RASTERW1"`，48B 主体 + 8B `checksum_word(crc32c)` 尾）：通过 `.tmp` -> `sync_all()` -> `rename` -> `sync_dir` 原子发布检查点绑定令牌、已提交 CPR `committed_version`、`checkpoint_lsn` 与最小保留段号 `min_segment_seq`。
   - `wal.<16-hex>.log` 段文件：默认 `64 MiB`（最小 `64 KiB`）预分配（`set_len` + `sync_all()` + `sync_dir`），包含 32B 校验段头（`"RASTWSEG"`）与连续帧（`"RWL"` 24B 帧头 + 键值载荷 + 8B 反全零/反全一 `checksum_word(crc32c)` 帧尾）。
-- 打开与恢复时自动识别预分配零填充尾及掉电导致的半截帧（torn tail），在恢复重放前将尾段截断并同步修复至最后一个完整校验帧边界。
+- 打开与恢复时按段有界内存流式校验与重放（`64 KiB` 流式读缓冲 + 单帧复用缓冲区，峰值内存与累计 WAL 总体积无关），首次创建多层 WAL 目录时自底向上持久化同步所有新建祖先目录与既有父目录；自动识别预分配零填充尾及掉电导致的半截帧（torn tail），在恢复重放前将尾段截断并同步修复至最后一个完整校验帧边界。
+- 一旦某次 WAL 批次写盘或 `fdatasync` 失败，引擎立即锁存 `fatal_err` 毒化状态并拒绝后续全部更高 LSN 的写入与检查点推进，彻底杜绝短暂 I/O 故障恢复后在磁盘上留下 LSN 缺口或产生假确认。
 
 ### 2.2 非侵入式 `WalCodec` Trait
 
