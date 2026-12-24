@@ -1,0 +1,5 @@
+Production lines: 23014/23842 (96.53%)
+Covered 435 public functions including 266 in store and tier
+Of these, 4 declarations are test-only
+Covered 1169 lines in 99 common methods
+Covered 256 lines in 12 read and write operations
