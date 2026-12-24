@@ -4,8 +4,8 @@
 
 use rasterkv::prelude::*;
 use rasterkv::{
-    AutoCompactionConfig, DeviceOptions, F2Config, F2Kv, FileDevice, Guid, Key, ReadCacheConfig,
-    Value, faster_hash, inspect_path,
+    AutoCompactionConfig, DeleteOptions, DeviceOptions, F2Config, F2Kv, F2Session, FileDevice,
+    Guid, Key, NullDevice, ReadCacheConfig, Value, faster_hash, inspect_path,
 };
 use std::cell::Cell;
 use std::fs;
@@ -943,7 +943,8 @@ fn split_checkpoint_wal_cut_memory_hot_f2_and_config_validation() {
         }
     }
 
-    // 3. Memory-only hot tier (`hot_dir = ""`) in `F2Kv::open_with_wal` still recovers 100% from WAL!
+    // 3. Memory-only hot tier (`hot_dir = ""`) in `F2Kv::open_with_wal` migrates full hot pages
+    //    to persistent cold storage during WAL replay instead of evicting live records to NullDevice!
     let f2_mem_root = dir.0.join("f2-mem-hot");
     let make_mem_f2 = || {
         let mut cfg = F2Config::new(&f2_mem_root);
@@ -961,26 +962,41 @@ fn split_checkpoint_wal_cut_memory_hot_f2_and_config_validation() {
     };
     {
         let (f2, _) =
-            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_mem_f2(), WalConfig::default())
-                .unwrap();
+            F2Kv::<u64, AtomicU64>::open_with_wal(make_mem_f2(), WalConfig::default()).unwrap();
         let mut s = f2.start_session();
-        assert_eq!(
-            s.upsert(
-                &mut BytesUpsert::<SpanByte>::new(b"mem-hot-key", b"durable-via-wal"),
-                1
-            ),
-            Status::Ok
-        );
+        // Write key A (1) and key B (2), then perform 600 in-place atomic updates on B.
+        // At runtime only 2 records exist on page 0; on replay, appending 600+ records exceeds
+        // the 4 x 4 KiB memory-only hot window and must migrate A into cold rather than losing it.
+        assert_eq!(s.upsert(&mut CounterOp::new(1, 0xCAFE_BABE), 1), Status::Ok);
+        assert_eq!(s.upsert(&mut CounterOp::new(2, 0), 2), Status::Ok);
+        for i in 1..=600u64 {
+            assert_eq!(s.rmw(&mut CounterOp::new(2, 1), 2 + i), Status::Ok);
+        }
     }
     {
         let (f2, summary) =
-            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_mem_f2(), WalConfig::default())
-                .unwrap();
-        assert_eq!(summary.replayed_records, 1);
+            F2Kv::<u64, AtomicU64>::open_with_wal(make_mem_f2(), WalConfig::default()).unwrap();
+        assert_eq!(summary.replayed_records, 602);
+        assert!(
+            f2.hot_store().head_address() <= f2.hot_store().begin_address(),
+            "replay must never evict live memory-only hot pages to NullDevice"
+        );
         let mut s = f2.start_session();
-        let mut rd = BytesRead::<SpanByte>::new(b"mem-hot-key");
-        assert_eq!(s.read(&mut rd, 1), Status::Ok);
-        assert_eq!(rd.bytes(), Some(b"durable-via-wal".as_slice()));
+        let read_val = |s: &mut F2Session<'_, u64, AtomicU64>, k: u64| {
+            let mut op = CounterOp::new(k, 0);
+            match s.read(&mut op, k + 10) {
+                Status::Ok => op.val,
+                Status::Pending => {
+                    s.complete_pending(true);
+                    let (st, v) = op.out.get().unwrap();
+                    assert_eq!(st, Status::Ok);
+                    v
+                }
+                other => panic!("missing key {k}: {other:?}"),
+            }
+        };
+        assert_eq!(read_val(&mut s, 1), 0xCAFE_BABE);
+        assert_eq!(read_val(&mut s, 2), 600);
     }
 }
 
@@ -1031,12 +1047,31 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
         .is_err()
     );
 
+    // `open_with_wal` must reject `filepath: None` (NullDevice cannot retain evicted pages).
     let mem_wal_dir = dir.0.join("mem-store-wal");
-    {
-        let (mem_store, _) = FasterKv::<[u8; 8], [u8; 16]>::open_with_wal(
+    assert_eq!(
+        FasterKv::<[u8; 8], [u8; 16]>::open_with_wal(
             StoreConfig {
                 index_buckets: 64,
                 filepath: None,
+                checkpoint_dir: None,
+                ..StoreConfig::default()
+            },
+            WalConfig {
+                dir: Some(mem_wal_dir.clone()),
+                ..WalConfig::default()
+            },
+        )
+        .err()
+        .map(|e| e.kind()),
+        Some(std::io::ErrorKind::InvalidInput)
+    );
+    let rc_ac_dir = dir.0.join("rc-ac-store");
+    {
+        let (store, _) = FasterKv::<[u8; 8], [u8; 16]>::open_with_wal(
+            StoreConfig {
+                index_buckets: 64,
+                filepath: Some(rc_ac_dir),
                 checkpoint_dir: None,
                 read_cache: Some(ReadCacheConfig::default()),
                 auto_compaction: Some(AutoCompactionConfig::with_budget(64 << 20)),
@@ -1048,7 +1083,7 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
             },
         )
         .unwrap();
-        let mut s = mem_store.start_session();
+        let mut s = store.start_session();
         assert_eq!(
             s.upsert(&mut ArrayPut(*b"mem-0001", [7u8; 16]), 1),
             Status::Ok
@@ -1277,8 +1312,123 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
         bad_f2_cfg.hot_index_buckets = 64;
         bad_f2_cfg.cold_index_buckets = 64;
         assert!(F2Kv::<u64, u64>::open_with_wal(bad_f2_cfg, WalConfig::default()).is_err());
+
+        let tiny_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 8,
+            mutable_fraction: 0.5,
+        };
+        // `with_device_and_wal` with no WAL dir / filepath / checkpoint_dir returns InvalidInput.
+        let err = FasterKv::<u64, u64>::with_device_and_wal(
+            StoreConfig {
+                index_buckets: 64,
+                log: tiny_log,
+                ..StoreConfig::default()
+            },
+            Arc::new(NullDevice),
+            WalConfig::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Mismatched/corrupt WAL upsert & delete payload lengths are rejected by both
+        // `FasterKv::open_with_wal` and `F2Kv::open_with_wal` (with explicit `WalConfig::dir`).
+        for is_delete in [false, true] {
+            let tag = if is_delete { "del" } else { "ups" };
+            let mismatch_wal = dir.0.join(format!("mismatch-wal-{tag}"));
+            let mismatch_store = dir.0.join(format!("mismatch-store-{tag}"));
+            {
+                let (kv32, _) = FasterKv::<u32, u32>::open_with_wal(
+                    StoreConfig {
+                        filepath: Some(mismatch_store.clone()),
+                        index_buckets: 64,
+                        log: tiny_log,
+                        ..StoreConfig::default()
+                    },
+                    WalConfig {
+                        dir: Some(mismatch_wal.clone()),
+                        ..WalConfig::default()
+                    },
+                )
+                .unwrap();
+                let mut s = kv32.start_session();
+                if is_delete {
+                    assert_eq!(
+                        s.delete_with_options(
+                            &SimpleDel32(1),
+                            1,
+                            DeleteOptions {
+                                force_tombstone: true
+                            },
+                        ),
+                        Status::Ok
+                    );
+                } else {
+                    assert_eq!(s.upsert(&mut SimplePut32(1, 2), 1), Status::Ok);
+                }
+            }
+            let single_err = FasterKv::<u64, u64>::open_with_wal(
+                StoreConfig {
+                    filepath: Some(dir.0.join(format!("mismatch-u64-{tag}"))),
+                    index_buckets: 64,
+                    log: tiny_log,
+                    ..StoreConfig::default()
+                },
+                WalConfig {
+                    dir: Some(mismatch_wal.clone()),
+                    ..WalConfig::default()
+                },
+            )
+            .err()
+            .unwrap();
+            assert_eq!(single_err.kind(), std::io::ErrorKind::InvalidData);
+
+            let mut f2_cfg = F2Config::new(dir.0.join(format!("mismatch-f2-{tag}")));
+            f2_cfg.hot_index_buckets = 64;
+            f2_cfg.cold_index_buckets = 64;
+            let f2_err = F2Kv::<u64, u64>::open_with_wal(
+                f2_cfg,
+                WalConfig {
+                    dir: Some(mismatch_wal),
+                    ..WalConfig::default()
+                },
+            )
+            .err()
+            .unwrap();
+            assert_eq!(f2_err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 }
+
+#[derive(Clone)]
+struct SimplePut32(u32, u32);
+// SAFETY: fixed `u32` key.
+unsafe impl KeyContext<u32> for SimplePut32 {
+    fn key(&self) -> &u32 {
+        &self.0
+    }
+}
+// SAFETY: initializes complete `u32` slot.
+unsafe impl UpsertContext<u32, u32> for SimplePut32 {
+    fn put(&mut self, slot: ValueSlot<'_, u32>) {
+        slot.write(self.1);
+    }
+    fn put_atomic(&mut self, _: &u32) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+struct SimpleDel32(u32);
+// SAFETY: fixed `u32` key.
+unsafe impl KeyContext<u32> for SimpleDel32 {
+    fn key(&self) -> &u32 {
+        &self.0
+    }
+}
+// SAFETY: standard fixed-key delete context with no custom cleanup invariants.
+unsafe impl DeleteContext<u32> for SimpleDel32 {}
 
 #[derive(Clone)]
 struct ArrayPut([u8; 8], [u8; 16]);

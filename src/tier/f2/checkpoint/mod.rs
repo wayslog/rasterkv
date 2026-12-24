@@ -709,7 +709,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         wal_config: crate::wal::WalConfig,
     ) -> io::Result<(Self, crate::wal::WalRecoverySummary)> {
         use crate::codec::wire::invalid;
-        use crate::store::wal_hook::status_to_io_error;
+        use crate::store::wal_hook::{map_status, status_to_io_error};
         use crate::types::wal_codec::{WalReplayDelete, WalReplayUpsert};
         use crate::wal::{WalEngine, WalOpKind, WalRecoverySummary};
 
@@ -733,10 +733,10 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         } else {
             match store.latest_checkpoint() {
                 Ok(tok) => {
-                    store
-                        .core_mut()
-                        .recover_inner(tok)
-                        .map_err(|s| status_to_io_error(s, "F2Kv checkpoint recovery failed"))?;
+                    map_status(
+                        store.core_mut().recover_inner(tok),
+                        "F2Kv checkpoint recovery failed",
+                    )?;
                     let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
                     let cut_lsn = wal_state
                         .manifest_checkpoint
@@ -755,28 +755,59 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         };
 
         let replayed_records = {
-            let mut session = store.start_session();
-            let count = wal_state.replay(committed_hot_ver, skip_lsn, |rec| match rec.kind {
-                WalOpKind::Upsert => {
-                    let mut ctx = WalReplayUpsert::<K, V>::new(rec.key, rec.value)
-                        .ok_or_else(|| invalid("corrupt WAL upsert key/value payload"))?;
-                    let status = session.upsert(&mut ctx, rec.lsn);
-                    if status != Status::Ok {
-                        return Err(status_to_io_error(status, "F2 WAL upsert replay failed"));
+            let hot_mem_only = store.inner.hot_memory_only;
+            let hot_compact_span = store.inner.hot.hlog().frames().saturating_sub(3).max(1);
+            let mut session = Some(store.start_session());
+            let count = wal_state.replay(committed_hot_ver, skip_lsn, &mut |rec| {
+                // When the hot tier is backed by `NullDevice` (`hot_dir` empty),
+                // migrate full hot pages to the persistent cold store before
+                // `HybridLog::head` can evict live replayed records into `NullDevice`.
+                if hot_mem_only {
+                    let hot = &store.inner.hot;
+                    let begin_page = hot.begin_address().page();
+                    let tail_page = hot.tail_address().page();
+                    if tail_page.saturating_sub(begin_page) >= hot_compact_span {
+                        session.take();
+                        let cutoff = crate::types::address::Address::new(tail_page, 0);
+                        hot.shift_read_only_to(cutoff);
+                        map_status(hot.wait_for_flushes(), "F2 hot WAL replay flush failed")?;
+                        let safe = hot.safe_read_only_address().min(cutoff);
+                        if safe > hot.begin_address() {
+                            let _ = map_status(
+                                store.compact_hot(safe, 1),
+                                "F2 hot WAL replay compaction failed",
+                            )?;
+                        }
+                        session = Some(store.start_session());
                     }
-                    Ok(())
                 }
-                WalOpKind::Delete { .. } => {
-                    let ctx = WalReplayDelete::<K>::new(rec.key)
-                        .ok_or_else(|| invalid("corrupt WAL delete key payload"))?;
-                    let status = session.delete(&ctx, rec.lsn);
-                    if !matches!(status, Status::Ok | Status::NotFound) {
-                        return Err(status_to_io_error(status, "F2 WAL delete replay failed"));
+                let s = session.as_mut().expect("active F2 WAL replay session");
+                match rec.kind {
+                    WalOpKind::Upsert => {
+                        let Some(mut ctx) = WalReplayUpsert::<K, V>::new(rec.key, rec.value) else {
+                            return Err(invalid("corrupt WAL upsert key/value payload"));
+                        };
+                        let status = s.upsert(&mut ctx, rec.lsn);
+                        if status != Status::Ok {
+                            return Err(status_to_io_error(status, "F2 WAL upsert replay failed"));
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    WalOpKind::Delete { .. } => {
+                        let Some(ctx) = WalReplayDelete::<K>::new(rec.key) else {
+                            return Err(invalid("corrupt WAL delete key payload"));
+                        };
+                        let status = s.delete(&ctx, rec.lsn);
+                        if !matches!(status, Status::Ok | Status::NotFound) {
+                            return Err(status_to_io_error(status, "F2 WAL delete replay failed"));
+                        }
+                        Ok(())
+                    }
                 }
             })?;
-            session.complete_pending(true);
+            if let Some(mut s) = session {
+                s.complete_pending(true);
+            }
             count
         };
 

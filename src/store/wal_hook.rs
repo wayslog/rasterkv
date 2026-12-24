@@ -4,7 +4,7 @@
 use super::{FasterKv, FasterKvCore, MAX_CONFIGURABLE_SLOTS, StoreConfig};
 use crate::codec::wire::invalid;
 use crate::common::epoch::SlotId;
-use crate::device::{Device, NullDevice, open_device};
+use crate::device::{Device, open_device};
 use crate::index::IndexBucketFormat;
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
@@ -51,11 +51,11 @@ impl<K: Key, V: Value> StoreWal<K, V> {
         self.engine.enqueue_record(
             op_version,
             WalOpKind::Upsert,
-            |buf| {
+            &mut |buf| {
                 // SAFETY: caller guarantees `key` points to a complete, aligned `K`.
                 unsafe { enc_k(key, buf) };
             },
-            |buf| {
+            &mut |buf| {
                 // SAFETY: caller guarantees `val` points to a complete, aligned `V`.
                 unsafe { enc_v(val, buf) };
             },
@@ -76,11 +76,11 @@ impl<K: Key, V: Value> StoreWal<K, V> {
         self.engine.enqueue_record(
             op_version,
             WalOpKind::Delete { force_tombstone },
-            |buf| {
+            &mut |buf| {
                 // SAFETY: caller guarantees `key` points to a complete, aligned `K`.
                 unsafe { enc_k(key, buf) };
             },
-            |_| {},
+            &mut |_| {},
         )
     }
 }
@@ -94,6 +94,14 @@ pub(crate) fn status_to_io_error(status: Status, context: &str) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, format!("{context}: {status:?}"))
+}
+
+#[inline]
+pub(crate) fn map_status<T>(res: Result<T, Status>, context: &str) -> io::Result<T> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(s) => Err(status_to_io_error(s, context)),
+    }
 }
 
 impl<K: Key, V: Value> FasterKvCore<K, V> {
@@ -245,14 +253,17 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
     ) -> io::Result<(Self, WalRecoverySummary)> {
         Self::validate_open_config(&config)?;
         wal_config.validate()?;
+        let Some(filepath) = config.filepath.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FasterKv::open_with_wal requires StoreConfig::filepath to back the hybrid log; use with_device_and_wal for custom devices",
+            ));
+        };
         if config.checkpoint_dir.is_none() {
-            config.checkpoint_dir = config.filepath.clone();
+            config.checkpoint_dir = Some(filepath.clone());
         }
         let wal_dir = resolve_single_store_wal_dir(&config, &wal_config)?;
-        let device: Arc<dyn Device> = match config.filepath.as_ref() {
-            Some(path) => open_device(path, config.device)?,
-            None => Arc::new(NullDevice),
-        };
+        let device: Arc<dyn Device> = open_device(filepath, config.device)?;
         Self::finish_open_with_wal(config, device, wal_dir, wal_config)
     }
 
@@ -336,9 +347,10 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
 
         let (checkpoint_index_token, checkpoint_log_token, committed_version, skip_lsn) =
             if let Some((idx_tok, log_tok, ver, cut_lsn)) = selected_ckpt {
-                store
-                    .recover(idx_tok, log_tok)
-                    .map_err(|s| status_to_io_error(s, "FasterKv checkpoint recovery failed"))?;
+                map_status(
+                    store.recover(idx_tok, log_tok),
+                    "FasterKv checkpoint recovery failed",
+                )?;
                 (Some(idx_tok), Some(log_tok), Some(ver), cut_lsn)
             } else {
                 (None, None, None, 0)
@@ -346,34 +358,37 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
 
         let replayed_records = {
             let mut session = store.start_session();
-            let count = wal_state.replay(committed_version, skip_lsn, |rec| match rec.kind {
-                WalOpKind::Upsert => {
-                    let mut ctx = WalReplayUpsert::<K, V>::new(rec.key, rec.value)
-                        .ok_or_else(|| invalid("corrupt WAL upsert key/value payload"))?;
-                    let status = session.upsert(&mut ctx, rec.lsn);
-                    if status != Status::Ok {
-                        return Err(status_to_io_error(status, "WAL upsert replay failed"));
+            let count =
+                wal_state.replay(committed_version, skip_lsn, &mut |rec| match rec.kind {
+                    WalOpKind::Upsert => {
+                        let Some(mut ctx) = WalReplayUpsert::<K, V>::new(rec.key, rec.value) else {
+                            return Err(invalid("corrupt WAL upsert key/value payload"));
+                        };
+                        let status = session.upsert(&mut ctx, rec.lsn);
+                        if status != Status::Ok {
+                            return Err(status_to_io_error(status, "WAL upsert replay failed"));
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                WalOpKind::Delete { force_tombstone } => {
-                    let ctx = WalReplayDelete::<K>::new(rec.key)
-                        .ok_or_else(|| invalid("corrupt WAL delete key payload"))?;
-                    let mut status = session.delete_with_options(
-                        &ctx,
-                        rec.lsn,
-                        DeleteOptions { force_tombstone },
-                    );
-                    if status == Status::Pending {
-                        session.complete_pending(true);
-                        status = Status::Ok;
+                    WalOpKind::Delete { force_tombstone } => {
+                        let Some(ctx) = WalReplayDelete::<K>::new(rec.key) else {
+                            return Err(invalid("corrupt WAL delete key payload"));
+                        };
+                        let mut status = session.delete_with_options(
+                            &ctx,
+                            rec.lsn,
+                            DeleteOptions { force_tombstone },
+                        );
+                        if status == Status::Pending {
+                            session.complete_pending(true);
+                            status = Status::Ok;
+                        }
+                        if !matches!(status, Status::Ok | Status::NotFound) {
+                            return Err(status_to_io_error(status, "WAL delete replay failed"));
+                        }
+                        Ok(())
                     }
-                    if !matches!(status, Status::Ok | Status::NotFound) {
-                        return Err(status_to_io_error(status, "WAL delete replay failed"));
-                    }
-                    Ok(())
-                }
-            })?;
+                })?;
             session.complete_pending(true);
             count
         };
@@ -437,6 +452,13 @@ mod tests {
         assert_eq!(
             status_to_io_error(Status::IoError, "ctx").kind(),
             io::ErrorKind::Other
+        );
+        assert_eq!(map_status(Ok(7u32), "ctx").unwrap(), 7);
+        assert_eq!(
+            map_status::<u32>(Err(Status::Corruption), "ctx")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
         );
     }
 }

@@ -107,8 +107,8 @@ pub(crate) fn append_record_frame(
     lsn: u64,
     op_version: u32,
     kind: WalOpKind,
-    encode_key: impl FnOnce(&mut Vec<u8>),
-    encode_val: impl FnOnce(&mut Vec<u8>),
+    encode_key: &mut dyn FnMut(&mut Vec<u8>),
+    encode_val: &mut dyn FnMut(&mut Vec<u8>),
 ) {
     let start = buf.len();
     buf.resize(start + RECORD_HEADER_BYTES, 0);

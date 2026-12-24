@@ -34,7 +34,6 @@ fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
     let mut existing_parent = None;
     while let Some(path) = cursor {
         if path.as_os_str().is_empty() {
-            existing_parent = Some(Path::new("."));
             break;
         }
         if path.exists() {
@@ -48,37 +47,40 @@ fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
     for path in created {
         sync_dir(path)?;
     }
-    if let Some(parent) = existing_parent {
-        sync_dir(parent)?;
-    }
+    sync_dir(existing_parent.unwrap_or_else(|| Path::new(".")))?;
     Ok(())
 }
 
-fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+fn read_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn read_up_to(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
-        match reader.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+        let n = read_chunk(reader, &mut buf[total..])?;
+        if n == 0 {
+            break;
         }
+        total += n;
     }
     Ok(total)
 }
 
-fn stream_is_all_zero(reader: &mut impl Read) -> io::Result<bool> {
+fn stream_is_all_zero(reader: &mut dyn Read) -> io::Result<bool> {
     let mut scratch = [0u8; 8192];
     loop {
-        match reader.read(&mut scratch) {
-            Ok(0) => return Ok(true),
-            Ok(n) => {
-                if scratch[..n].iter().any(|&b| b != 0) {
-                    return Ok(false);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+        let n = read_chunk(reader, &mut scratch)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if scratch[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
         }
     }
 }
@@ -128,20 +130,16 @@ fn read_next_frame_stream<'a>(
     frame_buf[0..4].copy_from_slice(&first);
     reader.read_exact(&mut frame_buf[4..RECORD_HEADER_BYTES])?;
 
-    let key_len = u32::from_le_bytes(frame_buf[16..20].try_into().expect("4B")) as usize;
-    let val_len = u32::from_le_bytes(frame_buf[20..24].try_into().expect("4B")) as usize;
-    let Some(frame_bytes) = RECORD_HEADER_BYTES
-        .checked_add(key_len)
-        .and_then(|n| n.checked_add(val_len))
-        .and_then(|n| n.checked_add(RECORD_TRAILER_BYTES))
-    else {
-        return Ok(FrameScan::InvalidTail("WAL frame total length overflow"));
-    };
-    if frame_bytes as u64 > remaining {
+    let key_len = u32::from_le_bytes(frame_buf[16..20].try_into().expect("4B")) as u64;
+    let val_len = u32::from_le_bytes(frame_buf[20..24].try_into().expect("4B")) as u64;
+    let frame_bytes_u64 =
+        RECORD_HEADER_BYTES as u64 + key_len + val_len + RECORD_TRAILER_BYTES as u64;
+    if frame_bytes_u64 > remaining {
         return Ok(FrameScan::InvalidTail(
             "truncated WAL record payload or trailer",
         ));
     }
+    let frame_bytes = frame_bytes_u64 as usize;
     frame_buf.resize(frame_bytes, 0);
     reader.read_exact(&mut frame_buf[RECORD_HEADER_BYTES..frame_bytes])?;
     Ok(decode_next_frame(frame_buf))
@@ -278,21 +276,16 @@ impl WriterIo {
         let end_offset = start_offset + bytes.len() as u64;
         let extended_file = end_offset > seg.allocated_len;
         seg.file.seek(SeekFrom::Start(start_offset))?;
-        if let Err(err) = seg.file.write_all(bytes) {
+        let write_sync_res = seg.file.write_all(bytes).and_then(|()| {
+            if extended_file {
+                seg.file.sync_all()
+            } else {
+                seg.file.sync_data()
+            }
+        });
+        if let Err(err) = write_sync_res {
             // Rewind/clear any partial write before releasing the segment lock so
             // subsequent batches never append after torn unwritten bytes.
-            let _ = seg.file.set_len(start_offset);
-            if self.pre_allocate && seg.allocated_len > start_offset {
-                let _ = seg.file.set_len(seg.allocated_len);
-            }
-            return Err(err);
-        }
-        let sync_res = if extended_file {
-            seg.file.sync_all()
-        } else {
-            seg.file.sync_data()
-        };
-        if let Err(err) = sync_res {
             let _ = seg.file.set_len(start_offset);
             if self.pre_allocate && seg.allocated_len > start_offset {
                 let _ = seg.file.set_len(seg.allocated_len);
@@ -380,15 +373,12 @@ impl WalOpenState {
     /// Streams and replays all validated WAL frames whose `lsn > skip_up_to_lsn`
     /// AND (if `committed_version` is `Some(v)`)
     /// `(op_version.wrapping_sub(v) as i32) > 0`.
-    pub(crate) fn replay<F>(
+    pub(crate) fn replay(
         &mut self,
         committed_version: Option<u32>,
         skip_up_to_lsn: u64,
-        mut apply: F,
-    ) -> io::Result<u64>
-    where
-        F: FnMut(WalRecordRef<'_>) -> io::Result<()>,
-    {
+        apply: &mut dyn FnMut(WalRecordRef<'_>) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let segments = std::mem::take(&mut self.segments_to_replay);
         let mut frame_buf = Vec::new();
         let mut replayed = 0u64;
@@ -483,8 +473,8 @@ impl WalEngine {
         let total_kept = kept_segments.len();
         for (idx, (seq, path)) in kept_segments.into_iter().enumerate() {
             let is_last = idx + 1 == total_kept;
-            if idx > 0 && seq != next_segment_seq {
-                return Err(invalid("missing interior WAL segment file in sequence"));
+            if seq != next_segment_seq {
+                return Err(invalid("missing WAL segment file in sequence"));
             }
             next_segment_seq = seq + 1;
 
@@ -638,8 +628,8 @@ impl WalEngine {
         &self,
         op_version: u32,
         kind: WalOpKind,
-        encode_key: impl FnOnce(&mut Vec<u8>),
-        encode_val: impl FnOnce(&mut Vec<u8>),
+        encode_key: &mut dyn FnMut(&mut Vec<u8>),
+        encode_val: &mut dyn FnMut(&mut Vec<u8>),
     ) -> u64 {
         let mut state = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
         let lsn = state.next_lsn;
@@ -651,14 +641,35 @@ impl WalEngine {
             state.pending_first_lsn = lsn;
         }
         state.pending_max_lsn = lsn;
+        // If a custom `WalCodec::encode_wal` panics mid-frame, latch `fatal_err`
+        // and discard buffered bytes before unwinding so no partial frame or LSN
+        // gap can ever be flushed and acknowledged by subsequent operations.
+        struct EncodeGuard<'a> {
+            state: &'a mut BatchState,
+            cv: &'a Condvar,
+            armed: bool,
+        }
+        impl Drop for EncodeGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    latch_fatal(self.state, self.cv, io::ErrorKind::Other);
+                }
+            }
+        }
+        let mut guard = EncodeGuard {
+            state: &mut state,
+            cv: &self.cv,
+            armed: true,
+        };
         append_record_frame(
-            &mut state.pending_buf,
+            &mut guard.state.pending_buf,
             lsn,
             op_version,
             kind,
             encode_key,
             encode_val,
         );
+        guard.armed = false;
         lsn
     }
 
@@ -699,10 +710,8 @@ impl WalEngine {
                                 .batch
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner);
-                            st.fatal_err.get_or_insert(io::ErrorKind::Other);
-                            st.pending_buf.clear();
                             st.flushing = false;
-                            self.engine.cv.notify_all();
+                            latch_fatal(&mut st, &self.engine.cv, io::ErrorKind::Other);
                         }
                     }
                 }
@@ -732,10 +741,7 @@ impl WalEngine {
                         self.cv.notify_all();
                     }
                     Err(err) => {
-                        state.fatal_err.get_or_insert(err.kind());
-                        state.pending_buf.clear();
-                        state.pending_first_lsn = 0;
-                        self.cv.notify_all();
+                        latch_fatal(&mut state, &self.cv, err.kind());
                         return Err(err);
                     }
                 }
@@ -765,11 +771,20 @@ impl WalEngine {
     }
 }
 
+fn latch_fatal(state: &mut BatchState, cv: &Condvar, kind: io::ErrorKind) {
+    state.fatal_err.get_or_insert(kind);
+    state.pending_buf.clear();
+    state.pending_first_lsn = 0;
+    cv.notify_all();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::guid::Guid;
     use std::sync::Arc;
+
+    fn noop_enc(_: &mut Vec<u8>) {}
 
     #[test]
     fn group_commit_rotation_torn_tail_repair_and_checkpoint_pruning() {
@@ -798,7 +813,7 @@ mod tests {
 
         let mut opened = WalEngine::open(dir.clone(), &cfg).unwrap();
         assert_eq!(opened.manifest_checkpoint, None);
-        assert_eq!(opened.replay(None, 0, |_| Ok(())).unwrap(), 0);
+        assert_eq!(opened.replay(None, 0, &mut |_| Ok(())).unwrap(), 0);
         let engine = Arc::new(opened.engine);
 
         // Concurrent multi-threaded group commit spanning multiple 64 KiB segments.
@@ -814,8 +829,8 @@ mod tests {
                             eng.enqueue_record(
                                 1,
                                 WalOpKind::Upsert,
-                                |b| b.extend_from_slice(&key.to_le_bytes()),
-                                |b| b.extend_from_slice(&payload),
+                                &mut |b| b.extend_from_slice(&key.to_le_bytes()),
+                                &mut |b| b.extend_from_slice(&payload),
                             )
                         };
                         eng.wait_durable(lsn).unwrap();
@@ -847,7 +862,7 @@ mod tests {
         let mut reopened = WalEngine::open(dir.clone(), &cfg).unwrap();
         let mut count = 0u64;
         let replayed = reopened
-            .replay(None, 0, |_rec| {
+            .replay(None, 0, &mut |_rec| {
                 count += 1;
                 Ok(())
             })
@@ -863,8 +878,8 @@ mod tests {
             WalOpKind::Delete {
                 force_tombstone: true,
             },
-            |b| b.extend_from_slice(&7u64.to_le_bytes()),
-            |_| {},
+            &mut |b| b.extend_from_slice(&7u64.to_le_bytes()),
+            &mut noop_enc,
         );
         reopened.engine.wait_durable(lsn_v2).unwrap();
         let tok = Guid::new();
@@ -885,7 +900,7 @@ mod tests {
         // Only the version-2 delete record (`lsn == 321`) should replay past `committed_version = 1`.
         let mut seen = Vec::new();
         let n = after_ckpt
-            .replay(Some(1), 0, |rec| {
+            .replay(Some(1), 0, &mut |rec| {
                 seen.push((rec.lsn, rec.op_version, rec.kind));
                 Ok(())
             })
@@ -1058,8 +1073,8 @@ mod tests {
             WalOpKind::Delete {
                 force_tombstone: false,
             },
-            |b| b.extend_from_slice(b"k"),
-            |_| {},
+            &mut |b| b.extend_from_slice(b"k"),
+            &mut noop_enc,
         );
         match decode_next_frame(&del_frame) {
             FrameScan::Record { record, .. } => {
@@ -1160,8 +1175,8 @@ mod tests {
                 let lsn = opened.engine.enqueue_record(
                     1,
                     WalOpKind::Upsert,
-                    |b| b.extend_from_slice(&i.to_le_bytes()),
-                    |b| b.extend_from_slice(&[0x5A; 1024]),
+                    &mut |b| b.extend_from_slice(&i.to_le_bytes()),
+                    &mut |b| b.extend_from_slice(&[0x5A; 1024]),
                 );
                 opened.engine.wait_durable(lsn).unwrap();
             }
@@ -1185,8 +1200,8 @@ mod tests {
             let lsn = reopened.engine.enqueue_record(
                 2,
                 WalOpKind::Upsert,
-                |b| b.extend_from_slice(&999u64.to_le_bytes()),
-                |b| b.extend_from_slice(&[0x7B; 60 * 1024]),
+                &mut |b| b.extend_from_slice(&999u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&[0x7B; 60 * 1024]),
             );
             reopened.engine.wait_durable(lsn).unwrap();
         }
@@ -1202,12 +1217,12 @@ mod tests {
                 99_999,
                 2,
                 WalOpKind::Upsert,
-                |b| b.extend_from_slice(&1u64.to_le_bytes()),
-                |b| b.extend_from_slice(&2u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
             );
             fs::write(last_path, raw).unwrap();
             let mut ok_open = WalEngine::open(dir.clone(), &cfg).unwrap();
-            assert_eq!(ok_open.replay(Some(1), 0, |_| Ok(())).unwrap(), 1);
+            assert_eq!(ok_open.replay(Some(1), 0, &mut |_| Ok(())).unwrap(), 1);
         }
 
         // Corrupt interior segment frame, zero/corrupt interior header, and non-contiguous
@@ -1245,16 +1260,16 @@ mod tests {
                 1,
                 1,
                 WalOpKind::Upsert,
-                |b| b.extend_from_slice(&1u64.to_le_bytes()),
-                |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
             );
             append_record_frame(
                 &mut gap_lsn_seg,
                 5,
                 1,
                 WalOpKind::Upsert,
-                |b| b.extend_from_slice(&2u64.to_le_bytes()),
-                |b| b.extend_from_slice(&2u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
             );
             fs::write(first_path, &gap_lsn_seg).unwrap();
             assert!(WalEngine::open(dir.clone(), &cfg).is_err());
@@ -1321,8 +1336,8 @@ mod tests {
             let failing_lsn = opened.engine.enqueue_record(
                 4,
                 WalOpKind::Upsert,
-                |b| b.extend_from_slice(&42u64.to_le_bytes()),
-                |b| b.extend_from_slice(&[0xEE; 64 * 1024]),
+                &mut |b| b.extend_from_slice(&42u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&[0xEE; 64 * 1024]),
             );
             assert!(opened.engine.wait_durable(failing_lsn).is_err());
             // Subsequent wait for the already-failed LSN returns immediately via latched `fatal_err`.
@@ -1330,12 +1345,10 @@ mod tests {
             // Remove the blocker (simulating transient I/O recovery): higher LSNs MUST STILL
             // fail rather than committing across an LSN gap on disk!
             fs::remove_dir(&blocker).unwrap();
-            let later_lsn = opened.engine.enqueue_record(
-                4,
-                WalOpKind::Upsert,
-                |b| b.extend_from_slice(&43u64.to_le_bytes()),
-                |b| b.extend_from_slice(&43u64.to_le_bytes()),
-            );
+            let later_lsn =
+                opened
+                    .engine
+                    .enqueue_record(4, WalOpKind::Upsert, &mut noop_enc, &mut noop_enc);
             assert!(later_lsn > failing_lsn);
             assert!(opened.engine.wait_durable(later_lsn).is_err());
             assert_eq!(opened.engine.durable_lsn(), durable_before);
@@ -1372,16 +1385,18 @@ mod tests {
             let lsn = opened.engine.enqueue_record(
                 1,
                 WalOpKind::Upsert,
-                |b| b.extend_from_slice(&1u64.to_le_bytes()),
-                |b| b.extend_from_slice(&9u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&9u64.to_le_bytes()),
             );
             opened.engine.wait_durable(lsn).unwrap();
             drop(opened);
 
-            // File path colliding with a WAL directory must fail `create_dir_all_durable`.
+            // File path colliding with a WAL directory must fail `create_dir_all_durable`
+            // and `list_wal_segments`.
             let file_blocker = dir.join("not-a-dir");
             fs::write(&file_blocker, b"file").unwrap();
             assert!(create_dir_all_durable(&file_blocker).is_err());
+            assert!(list_wal_segments(&file_blocker).is_err());
 
             let seg_path = list_wal_segments(&nested).unwrap()[0].1.clone();
             let valid_bytes = fs::read(&seg_path).unwrap();
@@ -1402,8 +1417,160 @@ mod tests {
                 mutated.extend_from_slice(&suffix);
                 fs::write(&seg_path, &mutated).unwrap();
                 let mut reopened = WalEngine::open(nested.clone(), &nested_cfg).unwrap();
-                assert_eq!(reopened.replay(None, 0, |_| Ok(())).unwrap(), 1);
+                assert_eq!(reopened.replay(None, 0, &mut |_| Ok(())).unwrap(), 1);
             }
+        }
+
+        // Missing leading retained segment (`seq != manifest.min_kept_segment`) must fail open!
+        {
+            let prefix_dir = dir.join("missing-first-seg");
+            let prefix_cfg = WalConfig {
+                dir: Some(prefix_dir.clone()),
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            };
+            let opened = WalEngine::open(prefix_dir.clone(), &prefix_cfg).unwrap();
+            for i in 0..90u64 {
+                let lsn = opened.engine.enqueue_record(
+                    1,
+                    WalOpKind::Upsert,
+                    &mut |b| b.extend_from_slice(&i.to_le_bytes()),
+                    &mut |b| b.extend_from_slice(&[0x33; 1024]),
+                );
+                opened.engine.wait_durable(lsn).unwrap();
+            }
+            drop(opened);
+            let segs = list_wal_segments(&prefix_dir).unwrap();
+            assert!(segs.len() >= 2 && segs[0].0 == 0);
+            fs::remove_file(&segs[0].1).unwrap();
+            assert!(WalEngine::open(prefix_dir, &prefix_cfg).is_err());
+        }
+
+        // Panicking encoder during `enqueue_record` must latch `fatal_err`, discard partial
+        // frame bytes, and prevent any subsequent write from being acknowledged.
+        {
+            let panic_dir = dir.join("encoder-panic");
+            let panic_cfg = WalConfig {
+                dir: Some(panic_dir.clone()),
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            };
+            let opened = WalEngine::open(panic_dir.clone(), &panic_cfg).unwrap();
+            let lsn1 = opened.engine.enqueue_record(
+                1,
+                WalOpKind::Upsert,
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&10u64.to_le_bytes()),
+            );
+            opened.engine.wait_durable(lsn1).unwrap();
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                opened.engine.enqueue_record(
+                    1,
+                    WalOpKind::Upsert,
+                    &mut |b| {
+                        b.extend_from_slice(&[0xAB; 4]);
+                        panic!("simulated WalCodec::encode_wal panic");
+                    },
+                    &mut noop_enc,
+                );
+            }));
+            assert!(panicked.is_err());
+
+            let lsn3 =
+                opened
+                    .engine
+                    .enqueue_record(1, WalOpKind::Upsert, &mut noop_enc, &mut noop_enc);
+            assert!(opened.engine.wait_durable(lsn3).is_err());
+            assert_eq!(opened.engine.durable_lsn(), lsn1);
+            drop(opened);
+
+            let mut reopened = WalEngine::open(panic_dir, &panic_cfg).unwrap();
+            assert_eq!(reopened.engine.durable_lsn(), lsn1);
+            assert_eq!(reopened.replay(None, 0, &mut |_| Ok(())).unwrap(), 1);
+        }
+
+        // Write error on an active pre-allocated segment must exercise the rewind path and latch
+        // `fatal_err`; also cover `read_chunk` EINTR retry, `read_up_to` short EOF, empty-segment
+        // replay skip, and `read_next_frame_stream` at `remaining == 0`.
+        {
+            struct FlakyReader {
+                interrupted: bool,
+                data: &'static [u8],
+                pos: usize,
+            }
+            impl Read for FlakyReader {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    if !self.interrupted {
+                        self.interrupted = true;
+                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    }
+                    let rem = &self.data[self.pos..];
+                    let take = rem.len().min(buf.len()).min(2);
+                    buf[..take].copy_from_slice(&rem[..take]);
+                    self.pos += take;
+                    Ok(take)
+                }
+            }
+            let mut flaky = FlakyReader {
+                interrupted: false,
+                data: b"abc",
+                pos: 0,
+            };
+            let mut out = [0u8; 8];
+            assert_eq!(read_up_to(&mut flaky, &mut out).unwrap(), 3);
+            assert_eq!(&out[..3], b"abc");
+
+            let ro_dir = dir.join("readonly-write-fail");
+            let ro_cfg = WalConfig {
+                dir: Some(ro_dir.clone()),
+                segment_bytes: 64 * 1024,
+                pre_allocate: true,
+            };
+            let opened = WalEngine::open(ro_dir.clone(), &ro_cfg).unwrap();
+            let lsn1 = opened.engine.enqueue_record(
+                1,
+                WalOpKind::Upsert,
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
+            );
+            opened.engine.wait_durable(lsn1).unwrap();
+            let seg_path = list_wal_segments(&ro_dir).unwrap()[0].1.clone();
+            {
+                let mut reader = BufReader::new(File::open(&seg_path).unwrap());
+                let mut frame_buf = Vec::new();
+                assert!(matches!(
+                    read_next_frame_stream(&mut reader, 32, 32, &mut frame_buf).unwrap(),
+                    FrameScan::ZeroTail
+                ));
+            }
+            {
+                let mut io_guard = opened.engine.io.lock().unwrap();
+                io_guard.active.as_mut().unwrap().file = File::open(&seg_path).unwrap();
+            }
+            let lsn2 = opened.engine.enqueue_record(
+                1,
+                WalOpKind::Upsert,
+                &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&3u64.to_le_bytes()),
+            );
+            assert!(opened.engine.wait_durable(lsn2).is_err());
+
+            // Empty segment (header only, `valid_end == SEGMENT_HEADER_BYTES`) is skipped on replay.
+            let empty_dir = dir.join("empty-seg-replay");
+            fs::create_dir_all(&empty_dir).unwrap();
+            let empty_seg = empty_dir.join(segment_file_name(0));
+            fs::write(&empty_seg, encode_segment_header(0)).unwrap();
+            let mut empty_open = WalEngine::open(
+                empty_dir,
+                &WalConfig {
+                    dir: None,
+                    segment_bytes: 64 * 1024,
+                    pre_allocate: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(empty_open.replay(None, 0, &mut |_| Ok(())).unwrap(), 0);
         }
 
         fs::remove_dir_all(dir).unwrap();
