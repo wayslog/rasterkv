@@ -7,6 +7,7 @@ pub mod kv;
 pub mod options;
 pub(crate) mod record;
 pub mod status;
+pub mod wal_codec;
 
 pub use address::Address;
 pub use bytes::{
@@ -20,3 +21,4 @@ pub use kv::{
 pub use options::{DeleteOptions, ReadOptions, RmwOptions};
 pub use record::{FIRST_VALID_OFFSET, RecordInfo};
 pub use status::Status;
+pub use wal_codec::WalCodec;

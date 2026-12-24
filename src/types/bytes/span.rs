@@ -1,6 +1,7 @@
 //! Variable-length inline `SpanByteKey` and append-only `SpanByte` value layout.
 
 use crate::types::kv::{Key, Value, ValueSlot, faster_hash};
+use crate::types::wal_codec::WalCodec;
 use std::fmt;
 
 #[inline]
@@ -52,7 +53,7 @@ impl SpanByteKey {
     /// Fixed header size in bytes (`4`).
     pub const HEADER_SIZE: usize = size_of::<Self>();
 
-    pub(super) const EMPTY: Self = Self { len: 0 };
+    pub(crate) const EMPTY: Self = Self { len: 0 };
 
     /// Number of inline payload bytes.
     #[inline(always)]
@@ -244,6 +245,83 @@ unsafe impl Value for SpanByte {
                 std::ptr::write_bytes(dst.cast::<u8>().add(Self::HEADER_SIZE), 0, payload);
             }
         }
+    }
+}
+
+impl WalCodec for SpanByteKey {
+    #[inline]
+    fn encode_wal(&self, _out: &mut Vec<u8>) {
+        debug_assert_eq!(self.len, 0);
+    }
+
+    #[inline]
+    fn decode_wal(bytes: &[u8]) -> Option<Self> {
+        bytes.is_empty().then_some(Self::EMPTY)
+    }
+
+    #[inline]
+    unsafe fn encode_wal_ptr(this: *const Self, out: &mut Vec<u8>) {
+        // SAFETY: caller supplies a complete, aligned `SpanByteKey` allocation.
+        out.extend_from_slice(unsafe { Self::as_bytes_ptr(this) });
+    }
+
+    #[inline]
+    fn wal_header_instance(_bytes: &[u8]) -> Option<Self> {
+        Some(Self::EMPTY)
+    }
+
+    #[inline]
+    fn wal_inline_size(bytes: &[u8]) -> Option<u32> {
+        Self::HEADER_SIZE
+            .checked_add(bytes.len())
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
+    #[inline]
+    fn wal_key_hash(bytes: &[u8]) -> Option<u64> {
+        Some(faster_hash(bytes))
+    }
+
+    #[inline]
+    unsafe fn wal_key_equals_ptr(bytes: &[u8], stored: *const Self) -> bool {
+        // SAFETY: caller supplies a complete, aligned `SpanByteKey` allocation.
+        unsafe { Self::as_bytes_ptr(stored) == bytes }
+    }
+
+    #[inline]
+    unsafe fn write_wal_key(bytes: &[u8], dst: *mut Self) {
+        // SAFETY: caller supplies an aligned, writable `4 + bytes.len()` allocation.
+        unsafe { write_span_key(bytes, dst) };
+    }
+}
+
+impl WalCodec for SpanByte {
+    #[inline]
+    fn encode_wal(&self, _out: &mut Vec<u8>) {
+        debug_assert_eq!(self.len, 0);
+    }
+
+    #[inline]
+    fn decode_wal(bytes: &[u8]) -> Option<Self> {
+        bytes.is_empty().then_some(Self { len: 0 })
+    }
+
+    #[inline]
+    unsafe fn encode_wal_ptr(this: *const Self, out: &mut Vec<u8>) {
+        // SAFETY: caller supplies a complete, aligned `SpanByte` allocation.
+        out.extend_from_slice(unsafe { Self::as_bytes_ptr(this) });
+    }
+
+    #[inline]
+    fn wal_inline_size(bytes: &[u8]) -> Option<u32> {
+        Self::HEADER_SIZE
+            .checked_add(bytes.len())
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
+    #[inline]
+    fn write_wal_value(bytes: &[u8], slot: ValueSlot<'_, Self>) {
+        Self::write_into(bytes, slot);
     }
 }
 

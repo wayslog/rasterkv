@@ -338,7 +338,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         expected: Address,
         source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> Outcome {
+    ) -> (Outcome, Option<u64>) {
         // SAFETY: caller upholds source pointer validity.
         unsafe {
             self.store.insert_rmw_if_head(

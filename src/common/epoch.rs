@@ -274,12 +274,14 @@ impl LightEpoch {
         self.current.0.load(Ordering::Acquire)
     }
 
-    /// Publishes the current epoch for this slot. The SeqCst store orders the
-    /// publication before any later load of protected boundaries.
+    /// Publishes the current epoch for this slot. The SeqCst store and fence
+    /// order the publication before any later `Acquire` load of protected
+    /// boundaries (preventing `STLR` -> `LDAR` reordering on Weak/ARMv8 memory models).
     #[inline]
     pub fn protect(&self, id: &SlotId) -> u64 {
         let epoch = self.current_epoch();
         self.slots[id.0].local_epoch.store(epoch, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         epoch
     }
 
@@ -562,6 +564,7 @@ impl LightEpoch {
 
     /// Recomputes the safe-to-reclaim epoch from all protected slots.
     pub fn compute_safe_to_reclaim(&self, current: u64) -> u64 {
+        std::sync::atomic::fence(Ordering::SeqCst);
         let oldest = self
             .slots
             .iter()
