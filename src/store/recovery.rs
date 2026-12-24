@@ -105,7 +105,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             return Err(Status::Aborted);
         }
         let mut index_load_started = false;
-        let result = self.recover_inner(index_dir, log_dir, &mut index_load_started, &mut replay);
+        let result = self.recover_inner(
+            index_token,
+            index_dir,
+            log_dir,
+            &mut index_load_started,
+            &mut replay,
+        );
         let version = result
             .as_ref()
             .map_or(rest.version, |info| info.version.wrapping_add(1));
@@ -119,6 +125,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     fn recover_inner(
         &mut self,
+        index_token: Guid,
         index_dir: std::path::PathBuf,
         log_dir: std::path::PathBuf,
         index_load_started: &mut bool,
@@ -242,8 +249,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             *self
                 .last_index_checkpoint
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) =
-                Some((index_meta.version, index_meta.log_begin_address));
+                .unwrap_or_else(PoisonError::into_inner) = Some((
+                index_token,
+                index_meta.version,
+                index_meta.log_begin_address,
+            ));
         }
         *self
             .continue_tokens

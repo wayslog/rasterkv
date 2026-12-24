@@ -172,12 +172,15 @@ impl CheckpointDirs {
     ///    recoverable `(IndexMetadata, LogMetadata)` pair on disk, used to guard
     ///    against premature physical HLog segment deletion before a newer
     ///    checkpoint commits.
-    /// 2. `latest_index`: `(version, log_begin_address)` of the most advanced
-    ///    valid `IndexMetadata`, used to pair a subsequent `checkpoint_hybrid_log`.
-    pub(crate) fn scan_committed_checkpoints(&self) -> (Option<Address>, Option<(u32, Address)>) {
+    /// 2. `latest_index`: `(index_token, version, log_begin_address)` of the most
+    ///    advanced valid `IndexMetadata`, used to pair a subsequent
+    ///    `checkpoint_hybrid_log`.
+    pub(crate) fn scan_committed_checkpoints(
+        &self,
+    ) -> (Option<Address>, Option<(Guid, u32, Address)>) {
         type CheckpointRank = (Address, Address, u32);
         let mut index_metas = Vec::new();
-        let mut latest_index: Option<(CheckpointRank, (u32, Address))> = None;
+        let mut latest_index: Option<(CheckpointRank, (Guid, u32, Address))> = None;
         for (tok, dir) in Self::list_token_dirs(&self.root.join("index-checkpoints")) {
             let Ok(meta) = IndexMetadata::read(&dir) else {
                 continue;
@@ -191,7 +194,7 @@ impl CheckpointDirs {
                 meta.version,
             );
             if latest_index.is_none_or(|(best, _)| rank > best) {
-                latest_index = Some((rank, (meta.version, meta.log_begin_address)));
+                latest_index = Some((rank, (tok, meta.version, meta.log_begin_address)));
             }
             index_metas.push((tok, meta));
         }

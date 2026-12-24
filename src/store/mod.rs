@@ -126,9 +126,10 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// (`Address::ZERO` if never called, keeping F2/ColdStore sub-stores under
     /// tier-owned truncation).
     pub(in crate::store) pending_truncate_begin: AtomicAddress,
-    /// `(version, log_begin_address)` of the latest completed index checkpoint,
-    /// used to advance `checkpoint_floor` when a paired `checkpoint_hybrid_log` commits.
-    pub(in crate::store) last_index_checkpoint: std::sync::Mutex<Option<(u32, Address)>>,
+    /// `(index_token, version, log_begin_address)` of the latest completed index
+    /// checkpoint, used to advance `checkpoint_floor` when a paired
+    /// `checkpoint_hybrid_log` commits.
+    pub(in crate::store) last_index_checkpoint: std::sync::Mutex<Option<(Guid, u32, Address)>>,
     /// Fast-path flag indicating whether `refresh_callback` is installed.
     pub(in crate::store) has_refresh_callback: std::sync::atomic::AtomicBool,
     /// When `Some(table_size)`, this store's index is managed externally (i.e.

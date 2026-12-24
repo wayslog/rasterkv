@@ -790,3 +790,109 @@ fn compaction_defers_segment_deletion_until_next_checkpoint_commits_or_prunes() 
         "pruning all checkpoints must release deferred segments"
     );
 }
+
+#[test]
+fn pruning_paired_index_during_in_flight_log_checkpoint_preserves_older_checkpoint_segments() {
+    let dir = TestDirectory::new("prune-paired-index-in-flight-log");
+    let log_dir = dir.0.join("log");
+    let ckpt_dir = dir.0.join("checkpoints");
+    let open_store = || {
+        FasterKv::<u64, AtomicU64>::open(StoreConfig {
+            index_buckets: 1 << 10,
+            filepath: Some(log_dir.clone()),
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            device: DeviceOptions {
+                segment_bits: 16,
+                ..DeviceOptions::default()
+            },
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        })
+        .unwrap()
+    };
+
+    const KEYS: u64 = 600;
+    let store = open_store();
+    let t1 = {
+        let mut s = store.start_session();
+        for k in 0..KEYS {
+            assert_eq!(s.upsert(&mut Op::new(k, k + 100), k + 1), Status::Ok);
+        }
+        let tok = store.checkpoint(None, None).expect("T1 starts");
+        assert!(s.complete_pending(true));
+        tok
+    };
+    assert!(log_dir.join("log.log0").exists());
+
+    // Advance log across segment 0 and compact begin past segment 0 while T1 still pins log.log0.
+    for round in 1..=4u64 {
+        store.shift_read_only_to(store.tail_address());
+        store.wait_for_flushes().unwrap();
+        let mut s = store.start_session();
+        for k in 0..KEYS {
+            assert_eq!(
+                s.upsert(&mut Op::new(k, k + 100 + round * 1000), round * 10_000 + k),
+                Status::Ok
+            );
+        }
+    }
+    store.shift_read_only_to(store.tail_address());
+    store.wait_for_flushes().unwrap();
+    {
+        let until = store.safe_read_only_address();
+        assert!(store.log_device_offset(until) >= (1 << 16));
+        let mut s = store.start_session();
+        let _ = s.compact(until, true, 2, false).unwrap();
+    }
+    assert!(log_dir.join("log.log0").exists());
+
+    // Complete index checkpoint T2, then start paired hybrid-log checkpoint T3 and prune T2
+    // while T3 is still in flight (keeping only T1).
+    let t2 = {
+        let mut s = store.start_session();
+        let tok = store.checkpoint_index(None).expect("T2 starts");
+        assert!(s.complete_pending(true));
+        tok
+    };
+    {
+        let mut s = store.start_session();
+        let _t3 = store.checkpoint_hybrid_log(None).expect("T3 starts");
+        // T3 is in flight (`Phase::Prepare`), so pruning except `[t1]` deletes T2's index!
+        let pruned = store.prune_checkpoints_except(&[t1]).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            !ckpt_dir
+                .join("index-checkpoints")
+                .join(t2.to_string())
+                .exists()
+        );
+        // Drive T3 to completion. Because its paired index T2 was pruned, T3 MUST NOT
+        // release T1's deferred segment truncation floor!
+        assert!(s.complete_pending(true));
+    }
+    assert!(
+        log_dir.join("log.log0").exists(),
+        "T1's log.log0 must not be deleted when T3's paired index T2 was pruned"
+    );
+    drop(store);
+
+    // T1 must remain 100% recoverable!
+    let mut store = open_store();
+    store.recover(t1, t1).unwrap();
+    let mut s = store.start_session();
+    for k in 0..KEYS {
+        let mut op = Op::new(k, 0);
+        match s.read(&mut op, k + 1) {
+            Status::Ok => assert_eq!(op.input, k + 100),
+            Status::Pending => {
+                assert!(s.complete_pending(true));
+                assert_eq!(op.out.get(), Some((Status::Ok, k + 100)));
+            }
+            other => panic!("unexpected status {other:?} for key {k}"),
+        }
+    }
+}
