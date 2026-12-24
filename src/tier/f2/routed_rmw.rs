@@ -359,11 +359,11 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             holds_old: old_lock.is_armed(),
             ..self.hot().mode()
         };
-        let outcome = {
+        let (outcome, wal_lsn) = {
             let _cut = self.hot_cut.read().unwrap_or_else(PoisonError::into_inner);
             self.with_hot(|hot| {
                 if hot.store().hlog().begin.load() != expected.begin {
-                    return Outcome::Done(Status::Aborted);
+                    return (Outcome::Done(Status::Aborted), None);
                 }
                 let source = words
                     .as_mut()
@@ -384,7 +384,11 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 }
             })
         };
-        // `_cut` is released before any shift, suspension, or retry.
+        // `_cut` is released before waiting on WAL `fdatasync`, shift, or suspension.
+        let outcome = match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
+            Ok(()) => outcome,
+            Err(err) => Outcome::Done(err),
+        };
         if matches!(outcome, Outcome::Done(_)) {
             self.recycle_rmw_buffer(words.take());
         }
@@ -604,7 +608,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             }
                         }
                     }
-                    let outcome = {
+                    let (outcome, wal_lsn) = {
                         let mut guard = FinishEntryOnUnwind {
                             session: self,
                             entry_id,
@@ -615,9 +619,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             .hot_cut
                             .read()
                             .unwrap_or_else(PoisonError::into_inner);
-                        let outcome = guard.session.with_hot(|hot| {
+                        let (outcome, wal_lsn) = guard.session.with_hot(|hot| {
                             if hot.store().hlog().begin.load() != expected.begin {
-                                return Outcome::Done(Status::Aborted);
+                                return (Outcome::Done(Status::Aborted), None);
                             }
                             let mode = hot.entry_mode_by_id(entry_id);
                             let source = words
@@ -629,7 +633,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
                             // provenance for `V` with `UnsafeCell` and inline tails) that
                             // stays live through the append.
-                            let outcome = unsafe {
+                            let res = unsafe {
                                 hot.insert_rmw_if_head(
                                     ctx,
                                     mode,
@@ -643,12 +647,16 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             if inv != 0 {
                                 hot.add_entry_invalidations(entry_id, inv);
                             }
-                            outcome
+                            res
                         });
                         guard.armed = false;
-                        outcome
+                        (outcome, wal_lsn)
                     };
-                    // `_cut` is released before any retry, shift, or hot restart.
+                    // `_cut` is released before waiting on WAL `fdatasync`, retry, shift, or hot restart.
+                    let outcome = match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
+                        Ok(()) => outcome,
+                        Err(err) => Outcome::Done(err),
+                    };
                     if matches!(outcome, Outcome::Done(_)) {
                         self.recycle_rmw_buffer(words.take());
                     }
