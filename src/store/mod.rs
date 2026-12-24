@@ -117,6 +117,19 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// Set once `WaitFlush -> PersistenceCallback` finishes syncing the hybrid
     /// log device and writing `cpr-checkpoints/<token>/info.dat`.
     pub(in crate::store) cpr_log_committed: std::sync::atomic::AtomicBool,
+    /// Minimum `log_begin_address` pinned by the latest committed checkpoint on
+    /// disk (`Address::MAX` when no committed checkpoint exists). Physical HLog
+    /// segment deletion in `shift_begin_address` is deferred above this floor
+    /// until a newer checkpoint commits or checkpoints are pruned.
+    pub(in crate::store) checkpoint_floor: AtomicAddress,
+    /// Highest `begin` requested by `shift_begin_address` on this store
+    /// (`Address::ZERO` if never called, keeping F2/ColdStore sub-stores under
+    /// tier-owned truncation).
+    pub(in crate::store) pending_truncate_begin: AtomicAddress,
+    /// `(index_token, version, log_begin_address)` of the latest completed index
+    /// checkpoint, used to advance `checkpoint_floor` when a paired
+    /// `checkpoint_hybrid_log` commits.
+    pub(in crate::store) last_index_checkpoint: std::sync::Mutex<Option<(Guid, u32, Address)>>,
     /// Fast-path flag indicating whether `refresh_callback` is installed.
     pub(in crate::store) has_refresh_callback: std::sync::atomic::AtomicBool,
     /// When `Some(table_size)`, this store's index is managed externally (i.e.
@@ -543,6 +556,14 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                 }
                 Arc::new(cache)
             });
+        let dirs = config.checkpoint_dir.map(|root| CheckpointDirs { root });
+        let (initial_floor, initial_index_ckpt) = match (&dirs, external_index_buckets) {
+            (Some(d), None) => {
+                let (floor, idx) = d.scan_committed_checkpoints();
+                (floor.unwrap_or(Address::MAX), idx)
+            }
+            _ => (Address::MAX, None),
+        };
         let inner = Arc::new(FasterKvCore {
             cold_blocks,
             hlog: HybridLog::with_alignment(
@@ -562,7 +583,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             gc: Default::default(),
             grow: Default::default(),
             truncations: Default::default(),
-            dirs: config.checkpoint_dir.map(|root| CheckpointDirs { root }),
+            dirs,
             checkpoint_dir_gate: std::sync::Mutex::new(()),
             continue_tokens: Default::default(),
             maintenance: Box::new(Maintenance::new(config.log_size_budget)),
@@ -574,6 +595,9 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             max_pending_ios: config.device.max_pending_ios,
             cpr_start_tail: AtomicAddress::new(Address::new(0, FIRST_VALID_OFFSET)),
             cpr_log_committed: std::sync::atomic::AtomicBool::new(false),
+            checkpoint_floor: AtomicAddress::new(initial_floor),
+            pending_truncate_begin: AtomicAddress::new(Address::new(0, 0)),
+            last_index_checkpoint: std::sync::Mutex::new(initial_index_ckpt),
             has_refresh_callback: std::sync::atomic::AtomicBool::new(false),
             external_index_buckets,
             refresh_callback: std::sync::Mutex::new(None),

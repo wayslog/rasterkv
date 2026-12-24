@@ -2771,3 +2771,96 @@ fn idle_tier_polls_preserve_refresh_callbacks_and_deferred_reclamation() {
     releaser.join().unwrap();
     assert_eq!(read.done.take(), Some((Status::Ok, 1)));
 }
+
+#[test]
+fn aborted_first_checkpoint_cleans_up_orphans_on_reopen_without_masking_corruption() {
+    for catalog_less in [false, true] {
+        let fixture = Fixture::new();
+        let config = if catalog_less {
+            fixture.catalog_less_config()
+        } else {
+            fixture.config.clone()
+        };
+        let hot_dir = if catalog_less {
+            config.hot_dir.clone()
+        } else {
+            config.root.join("hot")
+        };
+        let cold_dir = if catalog_less {
+            config.cold_dir.clone()
+        } else {
+            config.root.join("cold")
+        };
+
+        // 1. Crash right after creating empty `<tok>` directories on `hot`.
+        {
+            let _init = Store::open(config.clone()).unwrap();
+        }
+        let orphan1 = Guid::new();
+        fs::create_dir_all(hot_dir.join("index-checkpoints").join(orphan1.to_string())).unwrap();
+        fs::create_dir_all(hot_dir.join("cpr-checkpoints").join(orphan1.to_string())).unwrap();
+
+        let mut reopened = Store::open(config.clone()).unwrap();
+        assert_eq!(reopened.latest_checkpoint(), Err(Status::NotFound));
+        assert!(
+            !hot_dir
+                .join("cpr-checkpoints")
+                .join(orphan1.to_string())
+                .exists()
+        );
+
+        // 2. Crash after `hot` and `cold-index` wrote valid `info.dat`, before Phase-2 `cold` CPR finished.
+        assert_eq!(reopened.start_session().upsert(&mut Put(7), 1), Status::Ok);
+        let tok_ref = reopened.checkpoint().unwrap();
+        drop(reopened);
+
+        if !catalog_less {
+            fs::remove_file(config.root.join("f2-checkpoints")).unwrap();
+        }
+        fs::remove_file(
+            cold_dir
+                .join("cpr-checkpoints")
+                .join(tok_ref.to_string())
+                .join("info.dat"),
+        )
+        .unwrap();
+
+        let mut clean = Store::open(config.clone()).unwrap();
+        assert_eq!(clean.latest_checkpoint(), Err(Status::NotFound));
+        assert_eq!(clean.start_session().upsert(&mut Put(99), 1), Status::Ok);
+        let committed = clean.checkpoint().unwrap();
+        drop(clean);
+
+        let mut recovered = Store::open(config.clone()).unwrap();
+        assert_eq!(recovered.latest_checkpoint(), Ok(committed));
+        recovered.recover(committed).unwrap();
+        assert_eq!(read_key(&mut recovered.start_session(), 99, 2), 99);
+        drop(recovered);
+
+        // 3. Corrupt `info.dat` bytes on a catalog-less / pre-catalog store still fail closed.
+        let fixture_corrupt = Fixture::new();
+        let cfg_corrupt = if catalog_less {
+            fixture_corrupt.catalog_less_config()
+        } else {
+            fixture_corrupt.config.clone()
+        };
+        let hot_corrupt = if catalog_less {
+            cfg_corrupt.hot_dir.clone()
+        } else {
+            cfg_corrupt.root.join("hot")
+        };
+        {
+            let _init = Store::open(cfg_corrupt.clone()).unwrap();
+        }
+        let bad_tok = Guid::new();
+        let bad_dir = hot_corrupt
+            .join("cpr-checkpoints")
+            .join(bad_tok.to_string());
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("info.dat"), b"corrupt-bytes").unwrap();
+
+        let damaged = Store::open(cfg_corrupt).unwrap();
+        assert_eq!(damaged.latest_checkpoint(), Err(Status::Corruption));
+        assert!(damaged.try_start_session().is_none());
+    }
+}

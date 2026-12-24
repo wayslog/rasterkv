@@ -163,6 +163,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                                 entry_id,
                                 &mut pending,
                                 serial,
+                                prev_serial,
                                 expected,
                                 status,
                             );
@@ -271,6 +272,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         entry_id,
                         &mut pending,
                         serial,
+                        prev_serial,
                         expected,
                         status,
                         words,
@@ -411,7 +413,15 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     )
                 });
                 old_lock.disarm();
-                self.schedule_publish_retry(id, ctx.clone(), serial, expected, words, marked);
+                self.schedule_publish_retry(
+                    id,
+                    ctx.clone(),
+                    serial,
+                    prev_serial,
+                    expected,
+                    words,
+                    marked,
+                );
                 ControlFlow::Break(Status::Pending)
             }
             Outcome::Disk { .. } => unreachable!("insert_rmw_if_head never reads disk"),
@@ -423,6 +433,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         entry_id: u64,
         ctx: &mut C,
         serial: u64,
+        prev_serial: u64,
         expected: HotSnapshot,
         status: Status,
     ) where
@@ -432,15 +443,18 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             entry_id,
             ctx,
             serial,
+            prev_serial,
             AsyncRmwStep::AfterHot { expected, status },
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn continue_routed_rmw_after_cold<C>(
         &mut self,
         entry_id: u64,
         ctx: &mut C,
         serial: u64,
+        prev_serial: u64,
         expected: HotSnapshot,
         cold_status: Status,
         words: Vec<AlignedUninitBlock>,
@@ -451,6 +465,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             entry_id,
             ctx,
             serial,
+            prev_serial,
             AsyncRmwStep::AfterCold {
                 expected,
                 cold_status,
@@ -464,6 +479,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         entry_id: u64,
         ctx: &mut C,
         serial: u64,
+        prev_serial: u64,
         expected: HotSnapshot,
         words: Option<Vec<AlignedUninitBlock>>,
     ) where
@@ -473,6 +489,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             entry_id,
             ctx,
             serial,
+            prev_serial,
             AsyncRmwStep::TryPublish { expected, words },
         );
     }
@@ -484,6 +501,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         entry_id: u64,
         ctx: &mut C,
         serial: u64,
+        prev_serial: u64,
         initial: AsyncRmwStep,
     ) where
         C: RmwContext<K, V> + Clone + 'static,
@@ -513,6 +531,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                                         entry_id,
                                         &mut pending,
                                         serial,
+                                        prev_serial,
                                         expected,
                                         status,
                                         words,
@@ -565,6 +584,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             entry_id,
                             ctx.clone(),
                             serial,
+                            prev_serial,
                             expected,
                             words,
                             false,
@@ -645,16 +665,17 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                                 entry_id,
                                 ctx.clone(),
                                 serial,
+                                prev_serial,
                                 expected,
                                 words,
                                 marked,
                             );
                         }
                         Outcome::Shift => {
-                            // Never overwrite a later operation's serial on
-                            // `self.hot` when recovering an asynchronous pending entry.
+                            // Restore `prev_serial` across the shift unless a newer
+                            // operation has already advanced `self.hot.serial`.
                             self.with_hot(|hot| {
-                                hot.refresh_until_next_version();
+                                hot.shift_preserving_newer_serial(prev_serial, serial);
                                 hot.reset_pending_version(entry_id);
                             });
                             next = Some(AsyncRmwStep::RestartHot);
@@ -678,6 +699,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                                         id,
                                         &mut pending,
                                         serial,
+                                        prev_serial,
                                         expected,
                                         status,
                                     );
@@ -697,7 +719,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         }
                         Outcome::Shift => {
                             self.with_hot(|hot| {
-                                hot.refresh_until_next_version();
+                                hot.shift_preserving_newer_serial(prev_serial, serial);
                                 hot.reset_pending_version(entry_id);
                             });
                             next = Some(AsyncRmwStep::RestartHot);
@@ -711,11 +733,13 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn schedule_publish_retry<C>(
         &mut self,
         entry_id: u64,
         ctx: C,
         serial: u64,
+        prev_serial: u64,
         expected: HotSnapshot,
         words: Option<Vec<AlignedUninitBlock>>,
         marked: bool,
@@ -733,8 +757,14 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 Box::new(move || {
                     if let Some((mut ctx, words)) = state.borrow_mut().take() {
                         ready.push(Box::new(move |session| {
-                            session
-                                .try_publish_rmw_async(entry_id, &mut ctx, serial, expected, words);
+                            session.try_publish_rmw_async(
+                                entry_id,
+                                &mut ctx,
+                                serial,
+                                prev_serial,
+                                expected,
+                                words,
+                            );
                         }));
                     }
                 }),

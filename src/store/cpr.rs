@@ -756,7 +756,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         if next.phase == Phase::PersistenceCallback {
             let dirs = self.dirs.as_ref().expect("checkpoint dir").clone();
+            let action = next.action;
             let token = run.token;
+            let index_begin = run.index_meta.log_begin_address;
+            let log_version = run.log_meta.version;
             let failed = run.failed || self.hlog.flush_failed();
             let log_meta = (!failed).then(|| run.log_meta.clone());
             let extra_sessions = std::mem::take(&mut run.extra_sessions);
@@ -792,6 +795,30 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             if !commit_ok {
                 self.fail_checkpoint();
+            } else if self.external_index_buckets.is_none() {
+                // Serialize against concurrent `prune_checkpoints_except` (`checkpoint_dir_gate`
+                // -> `last_index_checkpoint`; `cpr` lock was already released above) so a paired
+                // `checkpoint_hybrid_log` never releases deferred truncation after its paired
+                // index checkpoint has been pruned.
+                let _dir_gate = self
+                    .checkpoint_dir_gate
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let committed_begin = match action {
+                    Action::CheckpointFull => Some(index_begin),
+                    Action::CheckpointHybridLog => self
+                        .last_index_checkpoint
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .and_then(|(idx_tok, ver, begin)| {
+                            (ver == log_version && dirs.index(idx_tok).join("info.dat").exists())
+                                .then_some(begin)
+                        }),
+                    _ => None,
+                };
+                if let Some(new_floor) = committed_begin {
+                    self.release_deferred_truncation(new_floor);
+                }
             }
             guard.armed = false;
             self.cpr_log_committed.store(true, Ordering::Release);
@@ -813,6 +840,16 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let dirs = self.dirs.as_ref().expect("checkpoint dir");
             let dir = dirs.index(run.token);
             run.failed |= dirs.sync_parents().is_err() || run.index_meta.write(&dir).is_err();
+        }
+        if !run.failed && self.external_index_buckets.is_none() {
+            *self
+                .last_index_checkpoint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((
+                run.token,
+                run.index_meta.version,
+                run.index_meta.log_begin_address,
+            ));
         }
         let status = if run.failed {
             Status::IoError
@@ -846,14 +883,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         } else {
             None
         };
-        if let Some(token) = active_token {
+        let removed = if let Some(token) = active_token {
             let mut effective = Vec::with_capacity(keep.len() + 1);
             effective.extend_from_slice(keep);
             effective.push(token);
-            dirs.prune_except(&effective)
+            dirs.prune_except(&effective)?
         } else {
-            dirs.prune_except(keep)
+            dirs.prune_except(keep)?
+        };
+        if self.external_index_buckets.is_none() {
+            let (floor, last_idx) = dirs.scan_committed_checkpoints();
+            *self
+                .last_index_checkpoint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = last_idx;
+            if active_token.is_none() {
+                self.release_deferred_truncation(floor.unwrap_or(Address::MAX));
+            }
         }
+        Ok(removed)
     }
 
     pub(super) fn log_checkpoint_committed(&self) -> bool {

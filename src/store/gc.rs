@@ -137,20 +137,40 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     /// Global work on entering GC_IN_PROGRESS: no I/O below the new begin
-    /// address is in flight any more, so release that storage.
+    /// address is in flight any more, so release storage up to any retained
+    /// on-disk checkpoint floor.
     pub(super) fn gc_truncate(&self) {
         let (begin, callback) = {
             let mut run = self.gc.lock().unwrap_or_else(PoisonError::into_inner);
             (run.begin, run.truncate_callback.take())
         };
+        self.pending_truncate_begin.monotonic_update(begin);
+        let effective = begin.min(self.checkpoint_floor.load());
         self.hlog.truncate(
-            begin,
+            effective,
             Box::new(move |offset| {
                 if let Some(callback) = callback {
                     callback(offset);
                 }
             }),
         );
+    }
+
+    /// Updates `checkpoint_floor` after a new checkpoint commits (or checkpoints
+    /// are pruned) and releases any HLog segments deferred by an earlier
+    /// `shift_begin_address` / compaction cycle.
+    pub(in crate::store) fn release_deferred_truncation(&self, new_floor: Address) {
+        self.checkpoint_floor.store(new_floor);
+        let requested = self.pending_truncate_begin.load();
+        if requested > Address::new(0, 0) {
+            let target = requested
+                .min(self.hlog.begin.load())
+                .min(new_floor)
+                .min(self.hlog.flushed_until());
+            if target > Address::new(0, 0) {
+                self.hlog.truncate(target, Box::new(|_| {}));
+            }
+        }
     }
 
     /// Clears index chunks until none are left (FASTER `GarbageCollect`) and
