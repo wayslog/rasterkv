@@ -596,7 +596,7 @@ mod tests {
         // `size_of::<Self>()` must be safely rejected on replay instead of publishing
         // mismatched or uninitialized inline allocations.
         #[repr(C)]
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct MismatchedSizeHeader(u32);
         // SAFETY: test-only type exercising `WalCodec` inline-size mismatch guard.
         unsafe impl Key for MismatchedSizeHeader {
@@ -626,8 +626,67 @@ mod tests {
             }
         }
         let raw4 = 7u32.to_le_bytes();
+        let bad_hdr = MismatchedSizeHeader(7);
+        assert_eq!(Key::hash(&bad_hdr), 0);
+        assert_eq!(Key::size(&bad_hdr), 64);
+        assert_eq!(Value::size(&bad_hdr), 64);
+        let mut enc_bad = Vec::new();
+        bad_hdr.encode_wal(&mut enc_bad);
+        assert_eq!(enc_bad, raw4);
+        assert!(MismatchedSizeHeader::decode_wal(&[1, 2]).is_none());
+        let mut bad_slot = MismatchedSizeHeader(9);
+        // SAFETY: `bad_slot` is an aligned writable 4-byte `MismatchedSizeHeader`.
+        unsafe { MismatchedSizeHeader::initialize_empty(ValueSlot::new(&raw mut bad_slot, 4)) };
+        assert_eq!(bad_slot, MismatchedSizeHeader(0));
         assert!(WalReplayUpsert::<MismatchedSizeHeader, FixedPair>::new(&raw4, &vb).is_none());
         assert!(WalReplayUpsert::<FixedPair, MismatchedSizeHeader>::new(&kb, &raw4).is_none());
         assert!(WalReplayDelete::<MismatchedSizeHeader>::new(&raw4).is_none());
+
+        // Primitive, array, and variable-length negative decode boundaries.
+        assert_eq!(u32::decode_wal(&[1, 2, 3]), None);
+        assert_eq!(u128::decode_wal(&[1u8; 15]), None);
+        assert_eq!(<[u8; 4]>::decode_wal(&[1, 2, 3]), None);
+        assert!(WalReplayUpsert::<SpanByteKey, AtomicSpanByte>::new(b"k", &[1, 2]).is_none());
+        assert!(
+            WalReplayUpsert::<SpanByteKey, AtomicSpanByte>::new(b"k", &[2, 0, 0, 0, 1, 2, 3])
+                .is_none()
+        );
+        assert!(WalReplayUpsert::<SpanByteKey, AtomicSpanByte>::new(b"k", &[0; 4]).is_some());
+        assert!(WalReplayDelete::<SpanByteKey>::new(b"k").is_some());
+
+        // Variable-length `SpanByte` / `AtomicSpanByte` `ValueSlot::len` and non-empty zeroing.
+        let mut sb_buf = [0xFFu64; 3];
+        // SAFETY: `sb_buf` is 8-byte aligned and 24 bytes wide (8B header + 16B payload).
+        unsafe {
+            let slot = ValueSlot::<SpanByte>::new(sb_buf.as_mut_ptr().cast::<SpanByte>(), 24);
+            assert_eq!(slot.len(), 24);
+            SpanByte::initialize_empty(slot);
+            assert_eq!(
+                SpanByte::as_bytes_ptr(sb_buf.as_ptr().cast::<SpanByte>()),
+                &[0u8; 20]
+            );
+        }
+        let empty_ka = SpanByteKey::EMPTY;
+        let empty_kb = SpanByteKey::decode_wal(b"").unwrap();
+        assert_eq!(empty_ka, empty_kb);
+        let mut ne_buf = [0u64; 3];
+        // SAFETY: `ne_buf` is 8-byte aligned and large enough for a 4B-payload `SpanByteKey`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                4u32.to_le_bytes().as_ptr(),
+                ne_buf.as_mut_ptr().cast::<u8>(),
+                4,
+            );
+            let ne_ref = &*ne_buf.as_ptr().cast::<SpanByteKey>();
+            assert_eq!(ne_ref, ne_ref);
+        }
+        let mut asb_buf = [0u64; 4];
+        // SAFETY: `asb_buf` is 8-byte aligned and 32 bytes wide (16B header + 16B capacity).
+        unsafe {
+            let slot =
+                ValueSlot::<AtomicSpanByte>::new(asb_buf.as_mut_ptr().cast::<AtomicSpanByte>(), 32);
+            assert_eq!(slot.len(), 32);
+            AtomicSpanByte::initialize_empty(slot);
+        }
     }
 }

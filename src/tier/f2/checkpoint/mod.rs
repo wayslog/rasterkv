@@ -152,6 +152,14 @@ impl<K: Key, V: Value> F2Kv<K, V> {
 
     fn open_without_bg(config: F2Config) -> io::Result<Self> {
         config.validate()?;
+        let dirs = open_directories(&config, false)?;
+        Self::open_without_bg_resolved(config, dirs)
+    }
+
+    fn open_without_bg_resolved(
+        config: F2Config,
+        dirs: (Option<PathBuf>, Option<PathBuf>, PathBuf),
+    ) -> io::Result<Self> {
         let effective_max_sessions = if config.max_sessions == 0 {
             MAX_SLOTS
         } else {
@@ -162,7 +170,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         } else {
             config.max_completed_sessions
         };
-        let (catalog_root, hot_path, cold) = open_directories(&config)?;
+        let (catalog_root, hot_path, cold) = dirs;
         let hot_memory_only = hot_path.is_none();
         let (persistence, ready, hot) = match hot_path {
             Some(hot_dir) => {
@@ -254,7 +262,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             if config.root.as_os_str().is_empty() {
                 (None, true, true, None, None)
             } else {
-                let (catalog_root, hot_path, cold) = open_directories(&config)?;
+                let (catalog_root, hot_path, cold) = open_directories(&config, false)?;
                 match hot_path {
                     Some(hot_dir) => {
                         let persistence = Persistence::new(catalog_root, effective_max_completed);
@@ -728,8 +736,15 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
             config.cold_dir.join("wal")
         };
 
+        // Durably create and sync all F2 storage directories (`root`, `cold`,
+        // `cold-index`, `hot`, and every missing ancestor up to their existing
+        // filesystem parents) BEFORE opening any `FileDevice` (which runs plain
+        // `fs::create_dir_all`) or `WalEngine::open`, so joint checkpoints and
+        // WAL pruning cannot lose newly created ancestor directory entries on
+        // power loss even when `WalConfig::dir` lives outside `F2Config::root`.
+        let dirs = open_directories(&config, true)?;
         let mut wal_state = WalEngine::open(wal_dir, &wal_config)?;
-        let mut store = Self::open_without_bg(config)?;
+        let mut store = Self::open_without_bg_resolved(config, dirs)?;
 
         let (recovered_tok, committed_hot_ver, skip_lsn) = if store.inner.hot_memory_only {
             (None, None, 0)
@@ -1541,11 +1556,18 @@ impl Drop for CheckpointRollback<'_> {
     }
 }
 
-fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<PathBuf>, PathBuf)> {
-    fn directory(path: &Path) -> io::Result<PathBuf> {
-        fs::create_dir_all(path)?;
+fn open_directories(
+    config: &F2Config,
+    durable: bool,
+) -> io::Result<(Option<PathBuf>, Option<PathBuf>, PathBuf)> {
+    let directory = |path: &Path| -> io::Result<PathBuf> {
+        if durable {
+            crate::wal::create_dir_all_durable(path)?;
+        } else {
+            fs::create_dir_all(path)?;
+        }
         path.canonicalize()
-    }
+    };
     fn validate_relative(requested: &Path) -> io::Result<()> {
         let reserved = ["f2-checkpoints", "f2-checkpoints.tmp"];
         if requested.as_os_str().is_empty()
@@ -1588,15 +1610,17 @@ fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<Pa
         return Ok((None, hot, cold));
     }
 
-    let root = directory(&config.root)?;
     validate_relative(&config.cold_dir)?;
+    if !config.hot_dir.as_os_str().is_empty() {
+        validate_relative(&config.hot_dir)?;
+    }
+    let root = directory(&config.root)?;
     let cold = directory(&root.join(&config.cold_dir))?;
     let _index = directory(&cold.join("cold-index"))?;
 
     let hot = if config.hot_dir.as_os_str().is_empty() {
         None
     } else {
-        validate_relative(&config.hot_dir)?;
         Some(directory(&root.join(&config.hot_dir))?)
     };
 

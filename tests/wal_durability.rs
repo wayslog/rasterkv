@@ -1750,3 +1750,304 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
         assert_eq!(f2.checkpoint(), Err(Status::IoError));
     }
 }
+
+// ============================================================================
+// 8. Disk-resident pending RMW, F2 cross-tier cold->hot routed RMW, and poison guards
+// ============================================================================
+
+#[test]
+fn single_store_disk_pending_rmw_and_f2_cross_tier_routed_rmw_with_wal() {
+    let tmp = TempDir::new("disk-and-routed-rmw");
+    let small_log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+
+    // --- Part A: Single-store `FasterKv::open_with_wal` disk-resident pending RMW + read cache + poison guards ---
+    let single_dir = tmp.0.join("single/nested/store");
+    let single_wal = tmp.0.join("single_wal/nested/wal");
+    let make_single_cfg = || StoreConfig {
+        index_buckets: 64,
+        filepath: Some(single_dir.clone()),
+        checkpoint_dir: Some(single_dir.clone()),
+        log: small_log,
+        read_cache: Some(ReadCacheConfig {
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            pre_allocate: false,
+        }),
+        ..StoreConfig::default()
+    };
+    let make_single_wal = || WalConfig {
+        dir: Some(single_wal.clone()),
+        segment_bytes: 64 * 1024,
+        pre_allocate: false,
+    };
+
+    {
+        let (store, _) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single_cfg(), make_single_wal())
+                .unwrap();
+        assert!(store.wal_enabled());
+        {
+            let mut s = store.start_session();
+            // Insert >16 KiB (`4 * 4 KiB` memory window) so early pages are evicted past `head` to disk.
+            for i in 0..48u32 {
+                let key = format!("sk-{i:03}");
+                let mut val = vec![b'a'; 600];
+                val[0..4].copy_from_slice(&i.to_le_bytes());
+                assert_eq!(
+                    s.upsert(
+                        &mut BytesUpsert::<SpanByte>::new(key.into_bytes(), val),
+                        i as u64 + 1
+                    ),
+                    Status::Ok
+                );
+            }
+        }
+        store.shift_read_only_to(store.tail_address());
+        assert_eq!(store.wait_for_flushes(), Ok(()));
+
+        // Execute pending disk RMW (`rmw_from_disk` -> `wait_wal_lsn_releasing_old`).
+        let mut s = store.start_session();
+        let mut rmw_ctx = BytesRmw::<SpanByte>::new(b"sk-000", b"init", |old| {
+            let mut next = old.to_vec();
+            next.extend_from_slice(b"-disk-rmw");
+            next
+        });
+        let st = s.rmw(&mut rmw_ctx, 100);
+        assert_eq!(st, Status::Pending);
+        s.complete_pending(true);
+        assert_eq!(rmw_ctx.status(), Some(Status::Ok));
+        assert!(store.wal_durable_lsn().unwrap() > 0);
+        drop(s);
+        // Simulate uncheckpointed crash right after disk-resident RMW.
+        drop(store);
+    }
+
+    // Reopen and verify the disk-resident RMW post-image survived (`RPO = 0`), then test
+    // poisoned-WAL rejection across `rmw`, `delete`, `checkpoint_index`, `checkpoint_hybrid_log`,
+    // and `checkpoint`.
+    {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single_cfg(), make_single_wal())
+                .unwrap();
+        assert!(summary.replayed_records >= 25);
+        let mut s = store.start_session();
+        let mut rd = BytesRead::<SpanByte>::new(b"sk-000");
+        let rst = s.read(&mut rd, 1);
+        if rst == Status::Pending {
+            s.complete_pending(true);
+            let (st, bytes) = rd.take_result().unwrap();
+            assert_eq!(st, Status::Ok);
+            assert!(bytes.unwrap().ends_with(b"-disk-rmw"));
+        } else {
+            assert_eq!(rst, Status::Ok);
+            assert!(rd.bytes().unwrap().ends_with(b"-disk-rmw"));
+        }
+
+        // Poison WAL by obstructing segment 1 rotation.
+        fs::create_dir_all(single_wal.join("wal.0000000000000001.log")).unwrap();
+        let mut poisoned = false;
+        for i in 0..40u64 {
+            if s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"poison-fill", [0x77; 2048]),
+                200 + i,
+            ) == Status::IoError
+            {
+                poisoned = true;
+                break;
+            }
+        }
+        assert!(poisoned);
+
+        // Both `rmw` and `delete` must fail closed before mutating RAM.
+        let mut blocked_rmw = BytesRmw::<SpanByte>::new(b"sk-000", b"x", |_| b"corrupted".to_vec());
+        assert_eq!(s.rmw(&mut blocked_rmw, 300), Status::IoError);
+        assert_eq!(s.delete(&BytesDelete::new(b"sk-000"), 301), Status::IoError);
+        drop(s);
+
+        assert_eq!(store.checkpoint(None, None), None);
+        assert_eq!(store.checkpoint_index(None), None);
+        assert_eq!(store.checkpoint_hybrid_log(None), None);
+    }
+
+    // Also verify non-read-cache `rmw` fast-path rejects poisoned WAL cleanly.
+    {
+        let fast_dir = tmp.0.join("fast_rmw/store");
+        let fast_wal = tmp.0.join("fast_rmw/wal");
+        let (store, _) = FasterKv::<SpanByteKey, SpanByte>::open_with_wal(
+            StoreConfig {
+                index_buckets: 64,
+                filepath: Some(fast_dir),
+                log: small_log,
+                ..StoreConfig::default()
+            },
+            WalConfig {
+                dir: Some(fast_wal.clone()),
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            },
+        )
+        .unwrap();
+        let mut s = store.start_session();
+        fs::create_dir_all(fast_wal.join("wal.0000000000000001.log")).unwrap();
+        let mut fast_poisoned = false;
+        for i in 0..64u64 {
+            if s.upsert(&mut BytesUpsert::<SpanByte>::new(b"p", [0x33; 2048]), 1 + i)
+                == Status::IoError
+            {
+                fast_poisoned = true;
+                break;
+            }
+        }
+        assert!(fast_poisoned);
+        let mut fast_rmw = BytesRmw::<SpanByte>::new(b"new-k", b"init", |_| b"upd".to_vec());
+        assert_eq!(s.rmw(&mut fast_rmw, 2), Status::IoError);
+    }
+
+    // --- Part B: Two-tier `F2Kv::open_with_wal` cross-tier cold -> hot routed RMW + recovery + poison ---
+    let f2_dir = tmp.0.join("f2_anc_a/f2_anc_b/store");
+    let f2_wal = tmp.0.join("f2_wal_a/f2_wal_b/wal");
+    let make_f2_cfg = || {
+        let mut cfg = F2Config::new(&f2_dir);
+        cfg.hot_index_buckets = 64;
+        cfg.cold_index_buckets = 64;
+        cfg.hot_log = small_log;
+        cfg.cold_log = small_log;
+        cfg.cold_index_log = small_log;
+        cfg
+    };
+    let make_f2_wal = || WalConfig {
+        dir: Some(f2_wal.clone()),
+        segment_bytes: 64 * 1024,
+        pre_allocate: false,
+    };
+
+    {
+        let plain_f2 = F2Kv::<u64, u64>::open({
+            let mut c = F2Config::new("");
+            c.cold_dir = tmp.0.join("plain_cold");
+            c.hot_dir = PathBuf::new();
+            c.hot_index_buckets = 64;
+            c.cold_index_buckets = 64;
+            c.hot_log = small_log;
+            c.cold_log = small_log;
+            c.cold_index_log = small_log;
+            c
+        })
+        .unwrap();
+        assert!(!plain_f2.wal_enabled());
+        assert_eq!(plain_f2.wal_durable_lsn(), None);
+        drop(plain_f2);
+
+        let (mut f2, _) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2_cfg(), make_f2_wal()).unwrap();
+        assert!(f2.wal_enabled());
+        {
+            let mut s = f2.start_session();
+            for i in 0..20u32 {
+                let k = format!("ck-{i:03}");
+                let v = format!("cold-base-{i:03}-{}", "x".repeat(320));
+                assert_eq!(
+                    s.upsert(
+                        &mut BytesUpsert::<SpanByte>::new(k.into_bytes(), v.into_bytes()),
+                        i as u64 + 1
+                    ),
+                    Status::Ok
+                );
+            }
+        }
+        // Compact hot -> cold so early keys reside exclusively in the cold store, then checkpoint.
+        let hot_tail = f2.hot_store().tail_address();
+        f2.hot_store().shift_read_only_to(hot_tail);
+        assert_eq!(f2.hot_store().wait_for_flushes(), Ok(()));
+        let safe = f2.hot_store().safe_read_only_address();
+        let _ = f2.compact_hot(safe, 1).unwrap();
+        let _ckpt = f2.checkpoint().unwrap();
+
+        // Execute cross-tier cold -> hot routed RMWs (both sync/cached and disk-pending, plus
+        // while `checkpoint_async` is active), then crash without committing a second checkpoint!
+        {
+            let mut s = f2.start_session();
+            for idx in [0u32, 1, 2] {
+                let key = format!("ck-{idx:03}");
+                let mut rctx = BytesRmw::<SpanByte>::new(key.into_bytes(), b"unused", |old| {
+                    let mut out = old.to_vec();
+                    out.extend_from_slice(b"|promoted");
+                    out
+                });
+                let st = s.rmw(&mut rctx, 50 + idx as u64);
+                if st == Status::Pending {
+                    s.complete_pending(true);
+                    assert_eq!(rctx.status(), Some(Status::Ok));
+                } else {
+                    assert_eq!(st, Status::Ok);
+                }
+            }
+            assert!(f2.wal_durable_lsn().unwrap() > 0);
+        }
+        drop(f2);
+    }
+
+    // Reopen `F2Kv::open_with_wal`: cold keys promoted via cross-tier RMW must have their
+    // `|promoted` post-image recovered from WAL, and poisoning WAL must block cold->hot RMW!
+    {
+        let (f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2_cfg(), make_f2_wal()).unwrap();
+        assert_eq!(summary.replayed_records, 3);
+        let mut s = f2.start_session();
+        for idx in [0u32, 1, 2] {
+            let key = format!("ck-{idx:03}");
+            let mut rd = BytesRead::<SpanByte>::new(key.into_bytes());
+            let st = s.read(&mut rd, 10 + idx as u64);
+            if st == Status::Pending {
+                s.complete_pending(true);
+                let (rst, val) = rd.take_result().unwrap();
+                assert_eq!(rst, Status::Ok);
+                assert!(val.unwrap().ends_with(b"|promoted"));
+            } else {
+                assert_eq!(st, Status::Ok);
+                assert!(rd.bytes().unwrap().ends_with(b"|promoted"));
+            }
+        }
+
+        // Poison F2's WAL and verify cross-tier cold -> hot RMW on an unmigrated cold key (`ck-005`)
+        // fails closed with `Status::IoError` without inserting into hot RAM.
+        fs::create_dir_all(f2_wal.join("wal.0000000000000001.log")).unwrap();
+        let mut f2_poisoned = false;
+        for i in 0..64u64 {
+            if s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"f2-poison", [0x44; 2048]),
+                900 + i,
+            ) == Status::IoError
+            {
+                f2_poisoned = true;
+                break;
+            }
+        }
+        assert!(f2_poisoned);
+        let mut cold_rmw =
+            BytesRmw::<SpanByte>::new(b"ck-005", b"unused", |_| b"should-not-publish".to_vec());
+        let cst = s.rmw(&mut cold_rmw, 950);
+        if cst == Status::Pending {
+            s.complete_pending(true);
+            assert_eq!(cold_rmw.status(), Some(Status::IoError));
+        } else {
+            assert_eq!(cst, Status::IoError);
+        }
+        let mut check_cold = BytesRead::<SpanByte>::new(b"ck-005");
+        let rst = s.read(&mut check_cold, 951);
+        let val = if rst == Status::Pending {
+            s.complete_pending(true);
+            check_cold.take_result().unwrap().1.unwrap()
+        } else {
+            check_cold.bytes().unwrap().to_vec()
+        };
+        assert!(val.starts_with(b"cold-base-005-"));
+    }
+}

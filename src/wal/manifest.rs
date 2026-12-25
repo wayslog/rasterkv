@@ -100,3 +100,93 @@ impl WalManifest {
         write_durable(&Self::path(dir), &self.encode_bytes())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn manifest_decode_rejects_every_corrupt_or_truncated_boundary_and_io_error() {
+        // Wrong magic with valid checksum.
+        let bad_magic = Encoder::new(u64::from_le_bytes(*b"BADMAGIC"))
+            .u64(WAL_MANIFEST_FORMAT)
+            .u64(0)
+            .u64(0)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&bad_magic).is_err());
+
+        // Unsupported format version.
+        let bad_ver = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT + 1)
+            .u64(0)
+            .u64(0)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&bad_ver).is_err());
+
+        // Truncated right after magic, format, min_kept_segment, and inside checkpoint fields.
+        let trunc_fmt = Encoder::new(WAL_MANIFEST_MAGIC).into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trunc_fmt).is_err());
+
+        let trunc_min_seg = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trunc_min_seg).is_err());
+
+        let trunc_flag = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT)
+            .u64(3)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trunc_flag).is_err());
+
+        let trunc_idx = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT)
+            .u64(3)
+            .u64(1)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trunc_idx).is_err());
+
+        let g = Guid::new();
+        let trunc_log = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT)
+            .u64(3)
+            .u64(1)
+            .u128(g.0)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trunc_log).is_err());
+
+        let trunc_ver = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT)
+            .u64(3)
+            .u64(1)
+            .u128(g.0)
+            .u128(g.0)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trunc_ver).is_err());
+
+        let trunc_lsn = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT)
+            .u64(3)
+            .u64(1)
+            .u128(g.0)
+            .u128(g.0)
+            .u64(1)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trunc_lsn).is_err());
+
+        // Trailing bytes rejected by `dec.finish()`.
+        let trailing = Encoder::new(WAL_MANIFEST_MAGIC)
+            .u64(WAL_MANIFEST_FORMAT)
+            .u64(0)
+            .u64(0)
+            .u64(99)
+            .into_checked_bytes();
+        assert!(WalManifest::decode_bytes(&trailing).is_err());
+
+        // Non-NotFound filesystem read error (e.g. `manifest` is a directory).
+        let dir = std::env::temp_dir().join(format!("raster-manifest-err-{}", Guid::new()));
+        fs::create_dir_all(WalManifest::path(&dir)).unwrap();
+        assert!(WalManifest::read_optional(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

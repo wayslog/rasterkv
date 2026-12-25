@@ -1240,6 +1240,7 @@ mod tests {
     #[test]
     fn non_preallocated_segments_and_interior_corruption_guards() {
         assert_eq!(parse_segment_file_name("manifest"), None);
+        assert_eq!(parse_segment_file_name("wal.0000000000000001.bad"), None);
         assert_eq!(parse_segment_file_name("wal.123.log"), None);
         assert_eq!(parse_segment_file_name("wal.00000000000000zz.log"), None);
         assert_eq!(
@@ -1798,6 +1799,43 @@ mod tests {
                 assert!(matches!(scan, FrameScan::InvalidTail(_)));
                 assert_eq!(frame_buf.capacity(), 0);
             }
+        }
+
+        // 7) `commit_checkpoint` failure latches fatal poison on the WAL engine.
+        {
+            let ckpt_err_dir = dir.join("ckpt-err");
+            let opened = WalEngine::open(
+                ckpt_err_dir.clone(),
+                &WalConfig {
+                    dir: Some(ckpt_err_dir.clone()),
+                    segment_bytes: 64 * 1024,
+                    pre_allocate: false,
+                },
+            )
+            .unwrap();
+            let lsn = opened.engine.enqueue_record(
+                1,
+                WalOpKind::Upsert,
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
+            );
+            opened.engine.wait_durable(lsn).unwrap();
+            // Obstruct `manifest.tmp` with a directory so `WalManifest::write` fails.
+            fs::create_dir_all(ckpt_err_dir.join("manifest.tmp")).unwrap();
+            let g = Guid::new();
+            assert!(
+                opened
+                    .engine
+                    .commit_checkpoint(WalCheckpointRef {
+                        index_token: g,
+                        log_token: g,
+                        committed_version: 1,
+                        cut_lsn: lsn,
+                    })
+                    .is_err()
+            );
+            assert!(opened.engine.is_poisoned());
+            assert!(opened.engine.check_healthy().is_err());
         }
 
         fs::remove_dir_all(dir).unwrap();

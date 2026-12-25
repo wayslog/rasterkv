@@ -550,4 +550,292 @@ mod tests {
             io::ErrorKind::InvalidData
         );
     }
+
+    #[test]
+    fn disk_pair_comparison_and_wal_poison_hooks_handle_all_branches() {
+        use crate::device::NullDevice;
+        use crate::device::segment_cache::capture_synced_dirs;
+        use crate::log::LogConfig;
+        use crate::tier::f2::{F2Config, F2Kv};
+        use crate::types::address::Address;
+        use std::fs;
+
+        let g1 = Guid::new();
+        let g2 = Guid::new();
+        let base_pair = CommittedCheckpointPair {
+            index_token: g1,
+            log_token: g1,
+            version: 1,
+            log_begin_address: Address::from_control(64),
+            final_address: Address::from_control(1024),
+        };
+        // Pruned manifest checkpoint on disk -> disk pair wins.
+        assert!(is_disk_pair_newer_than_manifest(None, 5, base_pair));
+        // Identical tokens -> not newer.
+        assert!(!is_disk_pair_newer_than_manifest(
+            Some(base_pair),
+            1,
+            base_pair
+        ));
+        // Higher address wins even when C++ reset version to 0.
+        let higher_addr = CommittedCheckpointPair {
+            index_token: g2,
+            log_token: g2,
+            version: 0,
+            log_begin_address: Address::from_control(64),
+            final_address: Address::from_control(2048),
+        };
+        assert!(is_disk_pair_newer_than_manifest(
+            Some(base_pair),
+            5,
+            higher_addr
+        ));
+        // Equal addresses fall back to wrapped version comparison.
+        let same_addr_newer_ver = CommittedCheckpointPair {
+            index_token: g2,
+            log_token: g2,
+            version: 3,
+            ..base_pair
+        };
+        assert!(is_disk_pair_newer_than_manifest(
+            Some(base_pair),
+            2,
+            same_addr_newer_ver
+        ));
+        assert!(!is_disk_pair_newer_than_manifest(
+            Some(base_pair),
+            4,
+            same_addr_newer_ver
+        ));
+
+        let root = std::env::temp_dir().join(format!("raster-wal-hook-{}", Guid::new()));
+        fs::create_dir_all(&root).unwrap();
+        let root_canon = root.canonicalize().unwrap();
+        let small_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+
+        // 1) `FasterKv::open_with_wal` with separate `filepath`, `checkpoint_dir`, and `WalConfig::dir`
+        //    durably syncs every missing ancestor directory + existing parent BEFORE opening devices.
+        let fp = root.join("s1/s2/store");
+        let ck = root.join("c1/c2/ckpt");
+        let wd = root.join("w1/w2/wal");
+        let (res, synced_single) = capture_synced_dirs(|| {
+            FasterKv::<u64, u64>::open_with_wal(
+                StoreConfig {
+                    index_buckets: 64,
+                    filepath: Some(fp.clone()),
+                    checkpoint_dir: Some(ck.clone()),
+                    log: small_log,
+                    ..StoreConfig::default()
+                },
+                WalConfig {
+                    dir: Some(wd.clone()),
+                    segment_bytes: 64 * 1024,
+                    pre_allocate: false,
+                },
+            )
+        });
+        let (store, _) = res.unwrap();
+        for expected in [
+            root_canon.clone(),
+            root.join("s1").canonicalize().unwrap(),
+            root.join("s1/s2").canonicalize().unwrap(),
+            fp.canonicalize().unwrap(),
+            root.join("c1").canonicalize().unwrap(),
+            root.join("c1/c2").canonicalize().unwrap(),
+            ck.canonicalize().unwrap(),
+            root.join("w1").canonicalize().unwrap(),
+            root.join("w1/w2").canonicalize().unwrap(),
+            wd.canonicalize().unwrap(),
+        ] {
+            assert!(
+                synced_single.contains(&expected),
+                "missing durable sync for {}",
+                expected.display()
+            );
+        }
+        store.advance_rest_version_at_least(None);
+        drop(store);
+
+        // 2) `FasterKv::with_device_and_wal` durably syncs missing `checkpoint_dir` ancestors
+        //    and exercises `wait_wal_lsn_unprotected` / `prepare_wal_checkpoint_commit` poison paths.
+        let dev_ck = root.join("d1/d2/ckpt");
+        let dev_wd = root.join("dw1/wal");
+        let (dev_res, synced_dev) = capture_synced_dirs(|| {
+            FasterKv::<u64, u64>::with_device_and_wal(
+                StoreConfig {
+                    index_buckets: 64,
+                    filepath: None,
+                    checkpoint_dir: Some(dev_ck.clone()),
+                    log: small_log,
+                    ..StoreConfig::default()
+                },
+                Arc::new(NullDevice),
+                WalConfig {
+                    dir: Some(dev_wd.clone()),
+                    segment_bytes: 64 * 1024,
+                    pre_allocate: false,
+                },
+            )
+        });
+        let (dev_store, _) = dev_res.unwrap();
+        assert!(synced_dev.contains(&root.join("d1").canonicalize().unwrap()));
+        assert!(synced_dev.contains(&dev_ck.canonicalize().unwrap()));
+
+        // Exercise unprotected `wait_wal_lsn_unprotected` (`was_protected == false`) and poison hooks.
+        let slot = dev_store.inner.epoch.reserve().unwrap();
+        assert!(!dev_store.inner.epoch.is_protected(&slot));
+        let k = 42u64;
+        let v = 99u64;
+        // SAFETY: `k` and `v` are live, aligned stack `u64` values for the duration of the call.
+        let lsn = unsafe {
+            dev_store
+                .inner
+                .active_wal()
+                .unwrap()
+                .enqueue_upsert(0, &raw const k, &raw const v)
+        };
+        assert_eq!(
+            dev_store.inner.wait_wal_lsn_unprotected(&slot, lsn),
+            Status::Ok
+        );
+        assert!(dev_store.inner.prepare_wal_before_checkpoint_commit());
+
+        // Poison WAL via obstructed `manifest.tmp` and verify all pre-commit/wait hooks fail closed.
+        fs::create_dir_all(dev_wd.join("manifest.tmp")).unwrap();
+        assert!(dev_store.commit_wal_checkpoint(g1, g1, 0, lsn).is_err());
+        assert!(dev_store.has_poisoned_wal());
+        assert!(!dev_store.inner.prepare_wal_before_checkpoint_commit());
+        assert_eq!(
+            dev_store.prepare_wal_checkpoint_commit(lsn),
+            Err(Status::IoError)
+        );
+        assert_eq!(
+            dev_store.wait_wal_lsn_parked(Some(lsn + 1)),
+            Err(Status::IoError)
+        );
+        assert_eq!(
+            dev_store.inner.wait_wal_lsn_unprotected(&slot, lsn + 1),
+            Status::IoError
+        );
+        dev_store.inner.epoch.release(slot);
+        drop(dev_store);
+
+        // 3) `F2Kv::open_with_wal` with multi-level missing `F2Config::root` AND separate
+        //    `WalConfig::dir` (plus standalone `root = ""` mode) durably syncs EVERY missing
+        //    ancestor directory before opening devices.
+        let f2_root = root.join("f1/f2/f2_store");
+        let f2_wal = root.join("fw1/fw2/wal");
+        let mut f2_cfg = F2Config::new(&f2_root);
+        f2_cfg.hot_dir = PathBuf::from("nested_hot/hot");
+        f2_cfg.cold_dir = PathBuf::from("nested_cold/cold");
+        f2_cfg.hot_index_buckets = 64;
+        f2_cfg.cold_index_buckets = 64;
+        f2_cfg.hot_log = small_log;
+        f2_cfg.cold_log = small_log;
+        f2_cfg.cold_index_log = small_log;
+        let (f2_res, synced_f2) = capture_synced_dirs(|| {
+            F2Kv::<u64, u64>::open_with_wal(
+                f2_cfg,
+                WalConfig {
+                    dir: Some(f2_wal.clone()),
+                    segment_bytes: 64 * 1024,
+                    pre_allocate: false,
+                },
+            )
+        });
+        let (f2_store, _) = f2_res.unwrap();
+        for expected in [
+            root_canon.clone(),
+            root.join("f1").canonicalize().unwrap(),
+            root.join("f1/f2").canonicalize().unwrap(),
+            f2_root.canonicalize().unwrap(),
+            f2_root.join("nested_cold").canonicalize().unwrap(),
+            f2_root.join("nested_cold/cold").canonicalize().unwrap(),
+            f2_root
+                .join("nested_cold/cold/cold-index")
+                .canonicalize()
+                .unwrap(),
+            f2_root.join("nested_hot").canonicalize().unwrap(),
+            f2_root.join("nested_hot/hot").canonicalize().unwrap(),
+            root.join("fw1").canonicalize().unwrap(),
+            root.join("fw1/fw2").canonicalize().unwrap(),
+            f2_wal.canonicalize().unwrap(),
+        ] {
+            assert!(
+                synced_f2.contains(&expected),
+                "missing durable F2 sync for {}",
+                expected.display()
+            );
+        }
+        drop(f2_store);
+
+        // Standalone C++ FASTER mode (`root == ""`) with default `wal_dir` under `hot_dir` and `cold_dir`.
+        let sh_hot = root.join("sh1/sh2/hot");
+        let sc_cold = root.join("sc1/sc2/cold");
+        let mut standalone_f2 = F2Config::new("");
+        standalone_f2.hot_dir = sh_hot.clone();
+        standalone_f2.cold_dir = sc_cold.clone();
+        standalone_f2.hot_index_buckets = 64;
+        standalone_f2.cold_index_buckets = 64;
+        standalone_f2.hot_log = small_log;
+        standalone_f2.cold_log = small_log;
+        standalone_f2.cold_index_log = small_log;
+        let (st_res, synced_st) = capture_synced_dirs(|| {
+            F2Kv::<u64, u64>::open_with_wal(
+                standalone_f2,
+                WalConfig {
+                    dir: None,
+                    segment_bytes: 64 * 1024,
+                    pre_allocate: false,
+                },
+            )
+        });
+        let (st_store, _) = st_res.unwrap();
+        for expected in [
+            root_canon,
+            root.join("sh1").canonicalize().unwrap(),
+            root.join("sh1/sh2").canonicalize().unwrap(),
+            sh_hot.canonicalize().unwrap(),
+            sh_hot.join("wal").canonicalize().unwrap(),
+            root.join("sc1").canonicalize().unwrap(),
+            root.join("sc1/sc2").canonicalize().unwrap(),
+            sc_cold.canonicalize().unwrap(),
+            sc_cold.join("cold-index").canonicalize().unwrap(),
+        ] {
+            assert!(
+                synced_st.contains(&expected),
+                "missing standalone F2 sync for {}",
+                expected.display()
+            );
+        }
+        drop(st_store);
+
+        // Memory-hot standalone mode (`root == ""` and `hot_dir == ""`) defaults `wal_dir` to `cold_dir/wal`.
+        let mc_cold = root.join("mc1/cold");
+        let mut mem_hot_standalone = F2Config::new("");
+        mem_hot_standalone.hot_dir = PathBuf::new();
+        mem_hot_standalone.cold_dir = mc_cold.clone();
+        mem_hot_standalone.hot_index_buckets = 64;
+        mem_hot_standalone.cold_index_buckets = 64;
+        mem_hot_standalone.hot_log = small_log;
+        mem_hot_standalone.cold_log = small_log;
+        mem_hot_standalone.cold_index_log = small_log;
+        let (mh_store, _) = F2Kv::<u64, u64>::open_with_wal(
+            mem_hot_standalone,
+            WalConfig {
+                dir: None,
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            },
+        )
+        .unwrap();
+        assert!(mc_cold.join("wal").is_dir());
+        drop(mh_store);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
