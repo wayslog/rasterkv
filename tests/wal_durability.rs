@@ -1242,7 +1242,7 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
             Status::IoError
         );
         // Even after removing the directory (simulated transient I/O recovery), subsequent writes
-        // must remain rejected so no LSN gap is ever acknowledged on disk.
+        // must remain rejected BEFORE mutating RAM, and checkpoints must also be rejected!
         fs::remove_dir(&blocker).unwrap();
         assert_eq!(
             s.upsert(
@@ -1251,6 +1251,11 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
             ),
             Status::IoError
         );
+        let mut probe_unmutated = BytesRead::<SpanByte>::new(b"must-still-fail");
+        assert_eq!(s.read(&mut probe_unmutated, 102), Status::NotFound);
+        assert_eq!(store.checkpoint(None, None), None);
+        assert_eq!(store.checkpoint_index(None), None);
+        assert_eq!(store.checkpoint_hybrid_log(None), None);
         assert_eq!(store.wal_durable_lsn(), Some(durable_before));
     }
     // Reopening recovers all 31 acknowledged writes with zero loss and no LSN gap.
@@ -1283,6 +1288,8 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
     {
         let mut f2_hot_wal = F2Config::new(dir.0.join("f2-hot-wal"));
         f2_hot_wal.root = PathBuf::new();
+        f2_hot_wal.hot_dir = dir.0.join("f2-hot-wal-hot");
+        f2_hot_wal.cold_dir = dir.0.join("f2-hot-wal-cold");
         f2_hot_wal.hot_index_buckets = 64;
         f2_hot_wal.cold_index_buckets = 64;
         f2_hot_wal.hot_compaction = Some(AutoCompactionConfig::with_budget(64 << 20));
@@ -1294,6 +1301,7 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
         let mut f2_cold_wal = F2Config::new(dir.0.join("f2-cold-wal"));
         f2_cold_wal.root = PathBuf::new();
         f2_cold_wal.hot_dir = PathBuf::new();
+        f2_cold_wal.cold_dir = dir.0.join("f2-cold-wal-cold");
         f2_cold_wal.hot_index_buckets = 64;
         f2_cold_wal.cold_index_buckets = 64;
         let (f2, _) = F2Kv::<u64, u64>::open_with_wal(f2_cold_wal, WalConfig::default()).unwrap();
@@ -1463,5 +1471,282 @@ unsafe impl KeyContext<[u8; 8]> for ArrayGet {
 impl ReadContext<[u8; 8], [u8; 16]> for ArrayGet {
     fn get(&mut self, value: &[u8; 16]) {
         self.1 = *value;
+    }
+}
+
+// ============================================================================
+// 6. Regression tests: aborted-checkpoint `op_version` monotonicity, C++
+//    version-0 checkpoint discovery, F2 poisoned-WAL checkpoint rejection, and
+//    deeply nested brand-new `filepath` creation
+// ============================================================================
+
+#[test]
+fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_data() {
+    let dir = TempDir::new("version-monotonicity-and-cpp");
+
+    // Part A: Single-tier `FasterKv` — deeply nested brand-new `filepath` + uncommitted
+    // `checkpoint_hybrid_log` (without paired index checkpoint) bumps `op_version` to 1,
+    // crashes, reopens, overwrites the same key, commits a full checkpoint, and crashes
+    // before `wal/manifest` updates: must NOT replay the older `op_version = 1` value!
+    let nested_single = dir.0.join("fresh-a").join("fresh-b").join("single-store");
+    let make_single = || StoreConfig {
+        index_buckets: 64,
+        filepath: Some(nested_single.clone()),
+        checkpoint_dir: None,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    };
+    {
+        let (store, _) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single(), WalConfig::default())
+                .unwrap();
+        let mut s = store.start_session();
+        // Unpaired `checkpoint_hybrid_log` advances runtime CPR version `0 -> 1` without
+        // forming a recoverable `(IndexMetadata, LogMetadata)` pair or advancing `wal/manifest`.
+        let orphan_log = store.checkpoint_hybrid_log(None).unwrap();
+        s.complete_pending(true);
+        // Write `"stale-v1"` at `op_version = 1`, then remove the unpaired log dir to simulate
+        // crashing mid-checkpoint after `Phase::InProgress` bumped `version` to `1`.
+        assert_eq!(
+            s.upsert(&mut BytesUpsert::<SpanByte>::new(b"acct", b"stale-v1"), 1),
+            Status::Ok
+        );
+        fs::remove_dir_all(
+            nested_single
+                .join("cpr-checkpoints")
+                .join(orphan_log.to_string()),
+        )
+        .unwrap();
+    }
+    // Reboot #1: no committed checkpoint pair exists; replays `"stale-v1"` and MUST advance
+    // resting `SystemState::version` to `>= 1` so new writes do not rewind to `op_version = 0`.
+    let committed_tok = {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single(), WalConfig::default())
+                .unwrap();
+        assert_eq!(summary.checkpoint_log_token, None);
+        assert_eq!(summary.replayed_records, 1);
+        let mut s = store.start_session();
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"acct", b"fresh-after-reboot"),
+                10
+            ),
+            Status::Ok
+        );
+        let tok = store.checkpoint(None, None).unwrap();
+        s.complete_pending(true);
+        tok
+    };
+    // Simulate crash right after `cpr-checkpoints/<tok>/info.dat` committed and before
+    // `wal/manifest` was written.
+    fs::remove_file(nested_single.join("wal").join("manifest")).unwrap();
+    {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single(), WalConfig::default())
+                .unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(committed_tok));
+        let mut s = store.start_session();
+        let mut rd = BytesRead::<SpanByte>::new(b"acct");
+        assert_eq!(s.read(&mut rd, 1), Status::Ok);
+        assert_eq!(
+            rd.bytes(),
+            Some(b"fresh-after-reboot".as_slice()),
+            "older pre-crash higher-op_version frame must never overwrite newer committed value"
+        );
+
+        // Advance `committed_version >= 2` in `wal/manifest` so we can simulate C++ FASTER
+        // recovering the folded store and taking a post-`Recover` `version = 0` checkpoint.
+        let tok_v2 = store.checkpoint(None, None).unwrap();
+        s.complete_pending(true);
+        assert_ne!(tok_v2, committed_tok);
+    }
+
+    // Part B: Simulate upstream C++ FASTER opening the folded single-tier store, resetting
+    // `version` to `0` on `Recover`, writing `"from-cpp-v0"`, and taking a new checkpoint whose
+    // `IndexMetadata.version == 0` and `LogMetadata.version == 0` (`ADR-0009` / `ADR-0010` §3).
+    let cpp_tok = {
+        let idx_tok = {
+            let (_, s) = FasterKv::<SpanByteKey, SpanByte>::open_with_wal(
+                make_single(),
+                WalConfig::default(),
+            )
+            .unwrap();
+            (
+                s.checkpoint_index_token.unwrap(),
+                s.checkpoint_log_token.unwrap(),
+            )
+        };
+        let mut plain = FasterKv::<SpanByteKey, SpanByte>::open(make_single()).unwrap();
+        plain.recover(idx_tok.0, idx_tok.1).unwrap();
+        let mut s = plain.start_session();
+        let sess_guid = s.guid();
+        let sess_serial = 1u64;
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"cpp-key", b"from-cpp-v0"),
+                sess_serial
+            ),
+            Status::Ok
+        );
+        let tok = plain.checkpoint(None, None).unwrap();
+        s.complete_pending(true);
+        drop(s);
+        drop(plain);
+
+        // Rewrite `version = 0` across `IndexMetadata`, `LogMetadata`, and `<guid>.dat`
+        // `SessionRecord` to match C++ `FasterKv::Recover` resetting `version` to `0`.
+        let idx_dir = nested_single
+            .join("index-checkpoints")
+            .join(tok.to_string());
+        let mut idx_meta = rasterkv::inspect::IndexMetadata::read(&idx_dir).unwrap();
+        idx_meta.version = 0;
+        idx_meta.write(&idx_dir).unwrap();
+
+        let log_dir = nested_single.join("cpr-checkpoints").join(tok.to_string());
+        let mut log_meta = rasterkv::inspect::LogMetadata::read(&log_dir).unwrap();
+        log_meta.version = 0;
+        log_meta.write(&log_dir).unwrap();
+        let sess_path = log_dir.join(format!("{sess_guid}.dat"));
+        let mut sess_raw = fs::read(&sess_path).unwrap();
+        sess_raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&sess_path, sess_raw).unwrap();
+        tok
+    };
+    {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single(), WalConfig::default())
+                .unwrap();
+        assert_eq!(
+            summary.checkpoint_log_token,
+            Some(cpp_tok),
+            "open_with_wal must select newer C++ version-0 checkpoint over stale manifest token"
+        );
+        assert_eq!(summary.replayed_records, 0);
+        let mut s = store.start_session();
+        let mut rd_cpp = BytesRead::<SpanByte>::new(b"cpp-key");
+        assert_eq!(s.read(&mut rd_cpp, 1), Status::Ok);
+        assert_eq!(rd_cpp.bytes(), Some(b"from-cpp-v0".as_slice()));
+        let mut rd_acct = BytesRead::<SpanByte>::new(b"acct");
+        assert_eq!(s.read(&mut rd_acct, 2), Status::Ok);
+        assert_eq!(rd_acct.bytes(), Some(b"fresh-after-reboot".as_slice()));
+    }
+
+    // Part C: Two-tier `F2Kv` — aborting a concurrent `checkpoint_async(true, None)` during
+    // its 2s lazy window AFTER Phase 1 hot CPR bumped `hot.version` and logged a WAL write,
+    // followed by reopen -> overwrite -> checkpoint + simulated crash before `wal/manifest`
+    // update, plus F2 poisoned-WAL checkpoint rejection!
+    let f2_root = dir.0.join("f2-abort-and-poison");
+    let f2_wal_dir = f2_root.join("wal");
+    let make_f2 = || {
+        let mut cfg = F2Config::new(&f2_root);
+        cfg.hot_index_buckets = 64;
+        cfg.cold_index_buckets = 64;
+        cfg.hot_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        cfg.cold_log = cfg.hot_log;
+        cfg.cold_index_log = cfg.hot_log;
+        cfg
+    };
+    let make_f2_wal = || WalConfig {
+        dir: Some(f2_wal_dir.clone()),
+        segment_bytes: 64 * 1024,
+        pre_allocate: false,
+    };
+    let stale_f2_manifest = {
+        let (mut f2, _) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
+        {
+            let mut s = f2.start_session();
+            assert_eq!(
+                s.upsert(&mut BytesUpsert::<SpanByte>::new(b"f2-k", b"v0"), 1),
+                Status::Ok
+            );
+        }
+        let _t0 = f2.checkpoint().unwrap();
+        let saved_manifest = fs::read(f2_wal_dir.join("manifest")).unwrap();
+
+        // Start concurrent checkpoint with 2s lazy window, drive active session until Phase 1
+        // hot CPR completes (`ColdStoreCheckpoint`, so `hot.version` is now `2`), write
+        // `"stale-lazy-v2"`, and drop `f2` immediately so `Drop` aborts Phase 2!
+        let mut s = f2.start_session();
+        let _aborted_tok = f2.checkpoint_async(true, None).unwrap();
+        while f2.checkpoint_phase() == rasterkv::F2CheckpointPhase::HotStoreCheckpoint {
+            s.refresh();
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"f2-k", b"stale-lazy-v2"),
+                2
+            ),
+            Status::Ok
+        );
+        drop(s);
+        drop(f2);
+        saved_manifest
+    };
+    // Reboot #1 after aborted Phase-2 checkpoint: overwrite `"f2-k"` with `"fresh-f2"`, commit
+    // `t_good`, then restore `stale_f2_manifest` (simulating crash right after `f2-checkpoints`
+    // catalog commit before `wal/manifest` updated).
+    let t_good = {
+        let (mut f2, _) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
+        {
+            let mut s = f2.start_session();
+            assert_eq!(
+                s.upsert(&mut BytesUpsert::<SpanByte>::new(b"f2-k", b"fresh-f2"), 10),
+                Status::Ok
+            );
+        }
+        let tok = f2.checkpoint().unwrap();
+        fs::write(f2_wal_dir.join("manifest"), &stale_f2_manifest).unwrap();
+        tok
+    };
+    // Reboot #2: must recover `t_good` with `"fresh-f2"` (not `"stale-lazy-v2"`), then verify
+    // poisoning F2's WAL rejects subsequent RAM mutations AND both `checkpoint` & `checkpoint_async`!
+    {
+        let (mut f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(t_good));
+        {
+            let mut s = f2.start_session();
+            let mut rd = BytesRead::<SpanByte>::new(b"f2-k");
+            assert_eq!(s.read(&mut rd, 1), Status::Ok);
+            assert_eq!(rd.bytes(), Some(b"fresh-f2".as_slice()));
+
+            // Poison WAL by blocking segment 1 rotation.
+            fs::create_dir_all(f2_wal_dir.join("wal.0000000000000001.log")).unwrap();
+            let mut poisoned = false;
+            for i in 0..40u64 {
+                let st = s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(b"fill", [0x55; 2048]),
+                    100 + i,
+                );
+                if st == Status::IoError {
+                    poisoned = true;
+                    break;
+                }
+            }
+            assert!(poisoned);
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(b"after-poison", b"blocked"),
+                    999
+                ),
+                Status::IoError
+            );
+            let mut check_unmutated = BytesRead::<SpanByte>::new(b"after-poison");
+            assert_eq!(s.read(&mut check_unmutated, 1000), Status::NotFound);
+            assert_eq!(f2.checkpoint_async(false, None), Err(Status::IoError));
+        }
+        assert_eq!(f2.checkpoint(), Err(Status::IoError));
     }
 }

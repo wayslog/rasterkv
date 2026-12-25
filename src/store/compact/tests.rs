@@ -215,6 +215,7 @@ fn prepare_copy_transfers_old_lock_to_pending() {
             &slot,
             mode,
             None,
+            &mut false,
             #[cfg(feature = "stats")]
             &mut 0,
         )
@@ -233,6 +234,7 @@ fn prepare_copy_transfers_old_lock_to_pending() {
             next,
             None,
             None,
+            &mut false,
             #[cfg(feature = "stats")]
             &mut 0,
         ),

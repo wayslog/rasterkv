@@ -737,6 +737,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 mode,
                 disk,
                 disk_pin,
+                &mut unwind.marked,
                 #[cfg(feature = "stats")]
                 &mut invalidations,
             ),
@@ -745,6 +746,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 slot,
                 mode,
                 disk_pin,
+                &mut unwind.marked,
                 #[cfg(feature = "stats")]
                 &mut invalidations,
             ),
@@ -757,6 +759,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         {
             *inv = inv.saturating_add(invalidations);
         }
+        entry.marked = unwind.marked;
         unwind.marked = false;
         self.advance(id, entry, step);
     }

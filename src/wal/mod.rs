@@ -6,7 +6,7 @@ mod engine;
 mod frame;
 mod manifest;
 
-pub(crate) use engine::{WalEngine, WalOpenState};
+pub(crate) use engine::{WalEngine, WalOpenState, create_dir_all_durable};
 pub(crate) use frame::WalOpKind;
 pub(crate) use manifest::WalCheckpointRef;
 

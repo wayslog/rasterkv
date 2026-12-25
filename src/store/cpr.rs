@@ -315,6 +315,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .checkpoint_dir_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.has_poisoned_wal() {
+            return None;
+        }
         let rest = self.state.load();
         if rest.phase != Phase::Rest || rest.action != Action::None {
             return None;
@@ -785,11 +788,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             let commit_ok = if let Some(mut meta) = log_meta {
                 let log_dir = dirs.log(token);
-                let extra_ok =
-                    extra_sessions.append_to(&mut meta, |rec| rec.write_file_synced(&log_dir));
+                let wal_ok = self.prepare_wal_before_checkpoint_commit();
+                let extra_ok = wal_ok
+                    && extra_sessions.append_to(&mut meta, |rec| rec.write_file_synced(&log_dir));
                 extra_ok
                     && self.hlog.sync_device().is_ok()
                     && dirs.sync_parents().is_ok()
+                    && !self.has_poisoned_wal()
                     && meta.write(&log_dir).is_ok()
             } else {
                 false
@@ -838,10 +843,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             _ => run.failed = true,
         }
+        if self.has_poisoned_wal() {
+            run.failed = true;
+        }
         if !run.failed {
             let dirs = self.dirs.as_ref().expect("checkpoint dir");
             let dir = dirs.index(run.token);
-            run.failed |= dirs.sync_parents().is_err() || run.index_meta.write(&dir).is_err();
+            run.failed |= dirs.sync_parents().is_err()
+                || self.has_poisoned_wal()
+                || run.index_meta.write(&dir).is_err();
         }
         if !run.failed && self.external_index_buckets.is_none() {
             *self
@@ -901,7 +911,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 .unwrap_or_else(PoisonError::into_inner) = last_idx;
             if active_token.is_none() {
                 self.release_deferred_truncation(
-                    pair.map_or(Address::MAX, |(_, _, _, begin)| begin),
+                    pair.map_or(Address::MAX, |p| p.log_begin_address),
                 );
             }
         }

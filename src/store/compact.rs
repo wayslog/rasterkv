@@ -256,6 +256,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         mode: OpMode,
         disk: Option<DiskRecord>,
         disk_pin: Option<DiskPin<'_>>,
+        marked: &mut bool,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         let Some(mut disk) = disk else {
@@ -303,6 +304,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
             slot,
             mode,
             disk_pin,
+            marked,
             #[cfg(feature = "stats")]
             invalidations,
         )
@@ -314,6 +316,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         slot: &SlotId,
         mode: OpMode,
         _: Option<DiskPin<'_>>,
+        _: &mut bool,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         #[cfg(feature = "stats")]

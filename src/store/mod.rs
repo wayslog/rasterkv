@@ -408,10 +408,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.io_stats()
     }
 
-    /// Opens local storage for a configured filepath, or a memory-only store
-    /// for an empty path. When `config.auto_compaction` is `Some`, starts
-    /// background compaction automatically and stops it cleanly on `Drop`.
-    pub fn open(mut config: StoreConfig) -> std::io::Result<Self> {
+    pub(in crate::store) fn validate_store_config(config: &StoreConfig) -> std::io::Result<()> {
         if !config.index_buckets.is_power_of_two() || config.index_buckets > i32::MAX as u64 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -435,6 +432,14 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         if let Some(compaction) = config.auto_compaction {
             compaction.validate()?;
         }
+        Ok(())
+    }
+
+    /// Opens local storage for a configured filepath, or a memory-only store
+    /// for an empty path. When `config.auto_compaction` is `Some`, starts
+    /// background compaction automatically and stops it cleanly on `Drop`.
+    pub fn open(mut config: StoreConfig) -> std::io::Result<Self> {
+        Self::validate_store_config(&config)?;
         if config.checkpoint_dir.is_none() {
             config.checkpoint_dir = config.filepath.clone();
         }
@@ -582,7 +587,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let (initial_floor, initial_index_ckpt) = match (&dirs, external_index_buckets) {
             (Some(d), None) => {
                 let (pair, idx) = d.scan_committed_checkpoints();
-                (pair.map_or(Address::MAX, |(_, _, _, begin)| begin), idx)
+                (pair.map_or(Address::MAX, |p| p.log_begin_address), idx)
             }
             _ => (Address::MAX, None),
         };
@@ -1003,6 +1008,7 @@ mod tests {
                         mode,
                         observed,
                         Some((&disk_value, false)),
+                        None,
                         #[cfg(feature = "stats")]
                         &mut 0,
                     ),

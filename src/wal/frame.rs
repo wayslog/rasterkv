@@ -56,6 +56,54 @@ pub(crate) struct WalRecordRef<'a> {
     pub(crate) value: &'a [u8],
 }
 
+pub(crate) struct ParsedFrameHeader {
+    pub(crate) lsn: u64,
+    pub(crate) op_version: u32,
+    pub(crate) kind: WalOpKind,
+    pub(crate) key_len: usize,
+    pub(crate) payload_end: usize,
+    pub(crate) frame_bytes: usize,
+}
+
+pub(crate) fn decode_frame_header(
+    bytes: &[u8; RECORD_HEADER_BYTES],
+) -> Result<ParsedFrameHeader, &'static str> {
+    let tag_and_op = u32::from_le_bytes(bytes[0..4].try_into().expect("4B"));
+    if (tag_and_op & 0x00FF_FFFF) != FRAME_TAG {
+        return Err("unexpected WAL record frame magic");
+    }
+    let Some(kind) = WalOpKind::from_code((tag_and_op >> 24) as u8) else {
+        return Err("unknown WAL operation code");
+    };
+    let op_version = u32::from_le_bytes(bytes[4..8].try_into().expect("4B"));
+    let lsn = u64::from_le_bytes(bytes[8..16].try_into().expect("8B"));
+    if lsn == 0 {
+        return Err("zero LSN in WAL record");
+    }
+    let key_len = u32::from_le_bytes(bytes[16..20].try_into().expect("4B")) as usize;
+    let val_len = u32::from_le_bytes(bytes[20..24].try_into().expect("4B")) as usize;
+    if matches!(kind, WalOpKind::Delete { .. }) && val_len != 0 {
+        return Err("non-empty value payload in WAL delete record");
+    }
+    let Some(payload_end) = RECORD_HEADER_BYTES
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(val_len))
+    else {
+        return Err("WAL record length overflow");
+    };
+    let Some(frame_bytes) = payload_end.checked_add(RECORD_TRAILER_BYTES) else {
+        return Err("WAL frame total length overflow");
+    };
+    Ok(ParsedFrameHeader {
+        lsn,
+        op_version,
+        kind,
+        key_len,
+        payload_end,
+        frame_bytes,
+    })
+}
+
 pub(crate) fn encode_segment_header(segment_seq: u64) -> [u8; SEGMENT_HEADER_BYTES] {
     let mut buf = [0u8; SEGMENT_HEADER_BYTES];
     buf[0..8].copy_from_slice(&SEGMENT_MAGIC);
@@ -164,49 +212,33 @@ pub(crate) fn decode_next_frame(bytes: &[u8]) -> FrameScan<'_> {
     if bytes.len() < MIN_RECORD_FRAME_BYTES {
         return FrameScan::InvalidTail("truncated WAL record header");
     }
-    if (tag_and_op & 0x00FF_FFFF) != FRAME_TAG {
-        return FrameScan::InvalidTail("unexpected WAL record frame magic");
-    }
-    let Some(kind) = WalOpKind::from_code((tag_and_op >> 24) as u8) else {
-        return FrameScan::InvalidTail("unknown WAL operation code");
+    let header: &[u8; RECORD_HEADER_BYTES] = bytes[..RECORD_HEADER_BYTES].try_into().expect("24B");
+    let parsed = match decode_frame_header(header) {
+        Ok(parsed) => parsed,
+        Err(reason) => return FrameScan::InvalidTail(reason),
     };
-    let op_version = u32::from_le_bytes(bytes[4..8].try_into().expect("4B"));
-    let lsn = u64::from_le_bytes(bytes[8..16].try_into().expect("8B"));
-    if lsn == 0 {
-        return FrameScan::InvalidTail("zero LSN in WAL record");
-    }
-    let key_len = u32::from_le_bytes(bytes[16..20].try_into().expect("4B")) as usize;
-    let val_len = u32::from_le_bytes(bytes[20..24].try_into().expect("4B")) as usize;
-    if matches!(kind, WalOpKind::Delete { .. }) && val_len != 0 {
-        return FrameScan::InvalidTail("non-empty value payload in WAL delete record");
-    }
-    let Some(payload_end) = RECORD_HEADER_BYTES
-        .checked_add(key_len)
-        .and_then(|n| n.checked_add(val_len))
-    else {
-        return FrameScan::InvalidTail("WAL record length overflow");
-    };
-    let Some(frame_bytes) = payload_end.checked_add(RECORD_TRAILER_BYTES) else {
-        return FrameScan::InvalidTail("WAL frame total length overflow");
-    };
-    if bytes.len() < frame_bytes {
+    if bytes.len() < parsed.frame_bytes {
         return FrameScan::InvalidTail("truncated WAL record payload or trailer");
     }
-    let stored_crc = u64::from_le_bytes(bytes[payload_end..frame_bytes].try_into().expect("8B"));
-    let expected_crc = checksum_word(crc32c(&bytes[..payload_end]));
+    let stored_crc = u64::from_le_bytes(
+        bytes[parsed.payload_end..parsed.frame_bytes]
+            .try_into()
+            .expect("8B"),
+    );
+    let expected_crc = checksum_word(crc32c(&bytes[..parsed.payload_end]));
     if stored_crc != expected_crc {
         return FrameScan::InvalidTail("WAL record CRC32C mismatch");
     }
-    let key = &bytes[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + key_len];
-    let value = &bytes[RECORD_HEADER_BYTES + key_len..payload_end];
+    let key = &bytes[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + parsed.key_len];
+    let value = &bytes[RECORD_HEADER_BYTES + parsed.key_len..parsed.payload_end];
     FrameScan::Record {
         record: WalRecordRef {
-            lsn,
-            op_version,
-            kind,
+            lsn: parsed.lsn,
+            op_version: parsed.op_version,
+            kind: parsed.kind,
             key,
             value,
         },
-        frame_bytes,
+        frame_bytes: parsed.frame_bytes,
     }
 }

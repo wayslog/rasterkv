@@ -384,7 +384,14 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 }
             })
         };
-        // `_cut` is released before waiting on WAL `fdatasync`, shift, or suspension.
+        // `_cut` and any `Phase::Prepare` old-side lock are released before
+        // waiting on WAL `fdatasync`, shift, or suspension.
+        if wal_lsn.is_some()
+            && matches!(outcome, Outcome::Done(s) if s != Status::Aborted)
+            && old_lock.disarm()
+        {
+            self.with_hot(|hot| hot.unlock_old_for_routed(ctx.key_hash()));
+        }
         let outcome = match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
             Ok(()) => outcome,
             Err(err) => Outcome::Done(err),
@@ -652,7 +659,13 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         guard.armed = false;
                         (outcome, wal_lsn)
                     };
-                    // `_cut` is released before waiting on WAL `fdatasync`, retry, shift, or hot restart.
+                    // `_cut` and any `Phase::Prepare` old-side lock are released
+                    // before waiting on WAL `fdatasync`, retry, shift, or hot restart.
+                    if wal_lsn.is_some()
+                        && matches!(outcome, Outcome::Done(s) if s != Status::Aborted)
+                    {
+                        self.with_hot(|hot| hot.release_pending_old_lock(entry_id));
+                    }
                     let outcome = match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
                         Ok(()) => outcome,
                         Err(err) => Outcome::Done(err),

@@ -1,7 +1,7 @@
 //! Variable-length inline `SpanByteKey` and append-only `SpanByte` value layout.
 
 use crate::types::kv::{Key, Value, ValueSlot, faster_hash};
-use crate::types::wal_codec::WalCodec;
+use crate::types::wal_codec::{InternalWalKeyOps, InternalWalValOps, InternalWalVtable, WalCodec};
 use std::fmt;
 
 #[inline]
@@ -248,10 +248,53 @@ unsafe impl Value for SpanByte {
     }
 }
 
+impl SpanByteKey {
+    #[inline]
+    unsafe fn encode_wal_raw(this: *const Self, out: &mut Vec<u8>) {
+        // SAFETY: caller supplies a complete, aligned `SpanByteKey` allocation.
+        out.extend_from_slice(unsafe { Self::as_bytes_ptr(this) });
+    }
+
+    #[inline]
+    fn wal_header(_bytes: &[u8]) -> Option<Self> {
+        Some(Self::EMPTY)
+    }
+
+    #[inline]
+    fn wal_size(bytes: &[u8]) -> Option<u32> {
+        Self::HEADER_SIZE
+            .checked_add(bytes.len())
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
+    #[inline]
+    fn wal_hash(bytes: &[u8]) -> Option<u64> {
+        Some(faster_hash(bytes))
+    }
+
+    #[inline]
+    unsafe fn wal_eq_ptr(bytes: &[u8], stored: *const Self) -> bool {
+        // SAFETY: caller supplies a complete, aligned `SpanByteKey` allocation.
+        unsafe { Self::as_bytes_ptr(stored) == bytes }
+    }
+
+    #[inline]
+    unsafe fn wal_write_ptr(bytes: &[u8], dst: *mut Self) {
+        // SAFETY: caller supplies an aligned, writable `4 + bytes.len()` allocation.
+        unsafe { write_span_key(bytes, dst) };
+    }
+}
+
 impl WalCodec for SpanByteKey {
     #[inline]
     fn encode_wal(&self, _out: &mut Vec<u8>) {
-        debug_assert_eq!(self.len, 0);
+        // Standalone `SpanByteKey` values in safe Rust always have `len == 0`
+        // (reading trailing bytes via `&self` would violate `size_of::<Self>()`
+        // provenance under Stacked/Tree Borrows; inline records use `__internal_vtable`).
+        assert_eq!(
+            self.len, 0,
+            "non-empty inline SpanByteKey must be encoded via record pointer"
+        );
     }
 
     #[inline]
@@ -260,45 +303,43 @@ impl WalCodec for SpanByteKey {
     }
 
     #[inline]
-    unsafe fn encode_wal_ptr(this: *const Self, out: &mut Vec<u8>) {
-        // SAFETY: caller supplies a complete, aligned `SpanByteKey` allocation.
+    fn __internal_vtable() -> Option<InternalWalVtable<Self>> {
+        Some(InternalWalVtable {
+            encode_ptr: Self::encode_wal_raw,
+            key_ops: Some(InternalWalKeyOps {
+                header_instance: Self::wal_header,
+                inline_size: Self::wal_size,
+                key_hash: Self::wal_hash,
+                key_equals_ptr: Self::wal_eq_ptr,
+                write_key: Self::wal_write_ptr,
+            }),
+            val_ops: None,
+        })
+    }
+}
+
+impl SpanByte {
+    #[inline]
+    unsafe fn encode_wal_raw(this: *const Self, out: &mut Vec<u8>) {
+        // SAFETY: caller supplies a complete, aligned `SpanByte` allocation.
         out.extend_from_slice(unsafe { Self::as_bytes_ptr(this) });
     }
 
     #[inline]
-    fn wal_header_instance(_bytes: &[u8]) -> Option<Self> {
-        Some(Self::EMPTY)
-    }
-
-    #[inline]
-    fn wal_inline_size(bytes: &[u8]) -> Option<u32> {
+    fn wal_size(bytes: &[u8]) -> Option<u32> {
         Self::HEADER_SIZE
             .checked_add(bytes.len())
             .and_then(|n| u32::try_from(n).ok())
-    }
-
-    #[inline]
-    fn wal_key_hash(bytes: &[u8]) -> Option<u64> {
-        Some(faster_hash(bytes))
-    }
-
-    #[inline]
-    unsafe fn wal_key_equals_ptr(bytes: &[u8], stored: *const Self) -> bool {
-        // SAFETY: caller supplies a complete, aligned `SpanByteKey` allocation.
-        unsafe { Self::as_bytes_ptr(stored) == bytes }
-    }
-
-    #[inline]
-    unsafe fn write_wal_key(bytes: &[u8], dst: *mut Self) {
-        // SAFETY: caller supplies an aligned, writable `4 + bytes.len()` allocation.
-        unsafe { write_span_key(bytes, dst) };
     }
 }
 
 impl WalCodec for SpanByte {
     #[inline]
     fn encode_wal(&self, _out: &mut Vec<u8>) {
-        debug_assert_eq!(self.len, 0);
+        assert_eq!(
+            self.len, 0,
+            "non-empty inline SpanByte must be encoded via record pointer"
+        );
     }
 
     #[inline]
@@ -307,21 +348,15 @@ impl WalCodec for SpanByte {
     }
 
     #[inline]
-    unsafe fn encode_wal_ptr(this: *const Self, out: &mut Vec<u8>) {
-        // SAFETY: caller supplies a complete, aligned `SpanByte` allocation.
-        out.extend_from_slice(unsafe { Self::as_bytes_ptr(this) });
-    }
-
-    #[inline]
-    fn wal_inline_size(bytes: &[u8]) -> Option<u32> {
-        Self::HEADER_SIZE
-            .checked_add(bytes.len())
-            .and_then(|n| u32::try_from(n).ok())
-    }
-
-    #[inline]
-    fn write_wal_value(bytes: &[u8], slot: ValueSlot<'_, Self>) {
-        Self::write_into(bytes, slot);
+    fn __internal_vtable() -> Option<InternalWalVtable<Self>> {
+        Some(InternalWalVtable {
+            encode_ptr: Self::encode_wal_raw,
+            key_ops: None,
+            val_ops: Some(InternalWalValOps {
+                inline_size: Self::wal_size,
+                write_value: Self::write_into,
+            }),
+        })
     }
 }
 

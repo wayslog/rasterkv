@@ -28,6 +28,11 @@ enum Attempt {
     Shift,
 }
 
+enum PublishSlot {
+    Published { wal_lsn: Option<u64> },
+    CasRetry,
+}
+
 /// Result of an operation that may need a record read from the device.
 pub(crate) enum Outcome {
     Done(Status),
@@ -321,6 +326,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                None,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
@@ -329,10 +335,29 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                None,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
         }
+    }
+
+    pub(super) fn internal_upsert_pending<C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        pending_marked: &mut bool,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        self.upsert_general(
+            slot_id,
+            ctx,
+            mode,
+            Some(pending_marked),
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
     }
 
     /// Upserts outside the plain fast path, kept out of line.
@@ -342,6 +367,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.phase == Phase::Rest {
@@ -349,6 +375,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                pending_marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
@@ -357,6 +384,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                pending_marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
@@ -369,8 +397,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
+        if self.has_poisoned_wal() {
+            return Outcome::Done(Status::IoError);
+        }
         let hash = ctx.key_hash();
         loop {
             match self.upsert_attempt::<REST, RC, C>(
@@ -383,7 +415,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             ) {
                 Attempt::Done(status) => return Outcome::Done(status),
                 Attempt::WalSync(lsn) => {
-                    return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                    return Outcome::Done(self.wait_wal_lsn_releasing_old(
+                        slot_id,
+                        lsn,
+                        hash,
+                        pending_marked,
+                    ));
                 }
                 Attempt::Retry => {}
                 Attempt::Shift => return Outcome::Shift,
@@ -474,58 +511,21 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
     }
 
-    /// Out-of-line WAL publication for an appended delete tombstone record.
-    ///
-    /// # Safety
-    /// `new_address` must point to a complete, initialized, published tombstone
-    /// protected by the caller's epoch.
+    /// Out-of-line WAL publication for an appended upsert, RMW, or delete record.
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn publish_appended_delete_wal(
+    fn publish_appended_wal_record(
         &self,
         wal: &super::wal_hook::StoreWal<K, V>,
         slot: Slot<'_>,
         new_address: Address,
         refreshed: bool,
-        version: u32,
-        force: bool,
         hash: u64,
+        enqueue: impl FnOnce(crate::types::record::Record<K, V>) -> u64,
     ) -> Option<u64> {
         let _stripe = wal.engine.lock_stripe(hash);
-        if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
-            let record = self.record(new_address);
-            // SAFETY: `record` was just allocated and remains epoch-protected.
-            let lsn = unsafe { wal.enqueue_delete(version, force, record.key_ptr()) };
-            return Some(lsn);
-        }
-        None
-    }
-
-    /// Out-of-line WAL publication for an appended upsert/RMW record.
-    ///
-    /// # Safety
-    /// `new_address` must point to a complete, initialized, published record
-    /// protected by the caller's epoch.
-    #[cold]
-    #[inline(never)]
-    unsafe fn publish_appended_upsert_wal(
-        &self,
-        wal: &super::wal_hook::StoreWal<K, V>,
-        slot: Slot<'_>,
-        new_address: Address,
-        refreshed: bool,
-        version: u32,
-        hash: u64,
-    ) -> Option<u64> {
-        let _stripe = wal.engine.lock_stripe(hash);
-        if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
-            let record = self.record(new_address);
-            // SAFETY: `record` was just allocated and remains epoch-protected.
-            let lsn = unsafe { wal.enqueue_upsert(version, record.key_ptr(), record.value_ptr()) };
-            return Some(lsn);
-        }
-        None
+        self.try_update_after_alloc(slot, new_address, refreshed, || hash)
+            .then(|| enqueue(self.record(new_address)))
     }
 
     /// Publishes an appended upsert/RMW record into `slot`, serializing WAL
@@ -542,16 +542,26 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         refreshed: bool,
         version: u32,
         hash: impl FnOnce() -> u64,
-    ) -> Option<Option<u64>> {
+    ) -> PublishSlot {
         if let Some(wal) = self.active_wal() {
-            // SAFETY: caller guarantees `new_address` is published and epoch-protected.
-            unsafe {
-                self.publish_appended_upsert_wal(wal, slot, new_address, refreshed, version, hash())
+            match self.publish_appended_wal_record(
+                wal,
+                slot,
+                new_address,
+                refreshed,
+                hash(),
+                |record| {
+                    // SAFETY: caller guarantees `new_address` is published and epoch-protected.
+                    unsafe { wal.enqueue_upsert(version, record.key_ptr(), record.value_ptr()) }
+                },
+            ) {
+                Some(lsn) => PublishSlot::Published { wal_lsn: Some(lsn) },
+                None => PublishSlot::CasRetry,
             }
-            .map(Some)
+        } else if self.try_update_after_alloc(slot, new_address, refreshed, hash) {
+            PublishSlot::Published { wal_lsn: None }
         } else {
-            self.try_update_after_alloc(slot, new_address, refreshed, hash)
-                .then_some(None)
+            PublishSlot::CasRetry
         }
     }
 
@@ -574,7 +584,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Err(status) => return Attempt::Done(status),
             };
         // SAFETY: `new_address` was just allocated and published under our epoch.
-        if let Some(wal_lsn) = unsafe {
+        if let PublishSlot::Published { wal_lsn } = unsafe {
             self.publish_appended_upsert(slot, new_address, refreshed, version, || ctx.key_hash())
         } {
             return wal_lsn.map_or(Attempt::Done(Status::Ok), Attempt::WalSync);
@@ -639,6 +649,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                None,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
@@ -647,10 +658,33 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                None,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
         }
+    }
+
+    pub(super) fn internal_rmw_pending<
+        const CREATE: bool,
+        const ABORT: bool,
+        C: RmwContext<K, V>,
+    >(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        pending_marked: &mut bool,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        self.rmw_general::<CREATE, ABORT, C>(
+            slot_id,
+            ctx,
+            mode,
+            Some(pending_marked),
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
     }
 
     /// RMWs outside the plain fast path, kept out of line.
@@ -660,6 +694,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.phase == Phase::Rest {
@@ -667,6 +702,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                pending_marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
@@ -675,6 +711,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 slot_id,
                 ctx,
                 mode,
+                pending_marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             )
@@ -693,8 +730,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
+        if self.has_poisoned_wal() {
+            return Outcome::Done(Status::IoError);
+        }
         let hash = ctx.key_hash();
         loop {
             match self.rmw_attempt::<REST, RC, CREATE, ABORT, C>(
@@ -707,7 +748,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             ) {
                 Attempt::Done(status) => return Outcome::Done(status),
                 Attempt::WalSync(lsn) => {
-                    return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                    return Outcome::Done(self.wait_wal_lsn_releasing_old(
+                        slot_id,
+                        lsn,
+                        hash,
+                        pending_marked,
+                    ));
                 }
                 Attempt::Disk(address, observed, marked) => {
                     return Outcome::Disk {
@@ -729,6 +775,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// # Safety
     /// Any supplied `*const V` must be properly aligned and point to a complete,
     /// initialized `V` that stays live for the duration of this call.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn rmw_from_disk<
         const CREATE: bool,
         const ABORT: bool,
@@ -740,15 +787,20 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         mode: OpMode,
         observed: Address,
         source: Option<(*const V, bool)>,
+        pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
+        if self.has_poisoned_wal() {
+            return Outcome::Done(Status::IoError);
+        }
         let hash = ctx.key_hash();
         let slot = self.index.find_or_create(hash);
         if self.skip_and_invalidate(slot.entry.address(), ctx) != observed {
-            return self.internal_rmw::<CREATE, ABORT, C>(
+            return self.rmw_general::<CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
+                pending_marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             );
@@ -794,17 +846,23 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } {
-            Ok(Some(wal_lsn)) => {
+            Ok(PublishSlot::Published { wal_lsn }) => {
                 drop(_guard);
                 match wal_lsn {
-                    Some(lsn) => Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn)),
+                    Some(lsn) => Outcome::Done(self.wait_wal_lsn_releasing_old(
+                        slot_id,
+                        lsn,
+                        hash,
+                        pending_marked,
+                    )),
                     None => Outcome::Done(Status::Ok),
                 }
             }
-            Ok(None) => self.internal_rmw::<CREATE, ABORT, C>(
+            Ok(PublishSlot::CasRetry) => self.rmw_general::<CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
+                pending_marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             ),
@@ -827,6 +885,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> (Outcome, Option<u64>) {
+        if self.has_poisoned_wal() {
+            return (Outcome::Done(Status::IoError), None);
+        }
         let hash = ctx.key_hash();
         let slot = self.index.find_or_create(hash);
         if self.skip_read_cache(slot.entry.address()) != expected {
@@ -864,8 +925,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } {
-            Ok(Some(wal_lsn)) => (Outcome::Done(Status::Ok), wal_lsn),
-            Ok(None) => (Outcome::Done(Status::Aborted), None),
+            Ok(PublishSlot::Published { wal_lsn }) => (Outcome::Done(Status::Ok), wal_lsn),
+            Ok(PublishSlot::CasRetry) => (Outcome::Done(Status::Aborted), None),
             Err(status) => (Outcome::Done(status), None),
         }
     }
@@ -910,7 +971,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     /// Appends from an owned source that cannot be evicted by allocation.
-    /// Returns `Ok(Some(wal_lsn))` when published, or `Ok(None)` on CAS retry.
+    ///
+    /// # Safety
+    /// Any supplied `source` (`*const V`) must be properly aligned and point to
+    /// a complete, initialized `V` that remains live for the duration of this call.
     #[allow(clippy::too_many_arguments)]
     unsafe fn publish_rmw<C: RmwContext<K, V>>(
         &self,
@@ -921,7 +985,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         version: u32,
         source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> Result<Option<Option<u64>>, Status> {
+    ) -> Result<PublishSlot, Status> {
         let value_size = source.map_or_else(
             || ctx.initial_value_size(),
             // SAFETY: caller guarantees `old` points to a complete, live `V`.
@@ -944,17 +1008,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         guard.disarm();
         // SAFETY: `new_address` was just allocated and published under our epoch.
-        if let Some(wal_lsn) = unsafe {
+        if let ret @ PublishSlot::Published { .. } = unsafe {
             self.publish_appended_upsert(slot, new_address, refreshed, version, || ctx.key_hash())
         } {
-            return Ok(Some(wal_lsn));
+            return Ok(ret);
         }
         record.set_invalid();
         #[cfg(feature = "stats")]
         {
             *invalidations = invalidations.saturating_add(1);
         }
-        Ok(None)
+        Ok(PublishSlot::CasRetry)
     }
 
     #[inline(always)]
@@ -1119,7 +1183,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         guard.disarm();
         // SAFETY: `new_address` was just allocated and published under our epoch.
-        if let Some(wal_lsn) = unsafe {
+        if let PublishSlot::Published { wal_lsn } = unsafe {
             self.publish_appended_upsert(slot, new_address, refreshed, version, || ctx.key_hash())
         } {
             return wal_lsn.map_or(Attempt::Done(Status::Ok), Attempt::WalSync);
@@ -1140,6 +1204,46 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         mode: OpMode,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
+        self.internal_delete_inner::<FORCE, C>(
+            slot_id,
+            ctx,
+            mode,
+            None,
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
+    }
+
+    pub(super) fn internal_delete_pending<const FORCE: bool, C: DeleteContext<K>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &C,
+        mode: OpMode,
+        pending_marked: &mut bool,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        self.internal_delete_inner::<FORCE, C>(
+            slot_id,
+            ctx,
+            mode,
+            Some(pending_marked),
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
+    }
+
+    #[inline]
+    fn internal_delete_inner<const FORCE: bool, C: DeleteContext<K>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &C,
+        mode: OpMode,
+        pending_marked: Option<&mut bool>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        if self.has_poisoned_wal() {
+            return Outcome::Done(Status::IoError);
+        }
         let hash = ctx.key_hash();
         loop {
             let Some(slot) = (if FORCE {
@@ -1192,7 +1296,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             unsafe { wal.enqueue_delete(mode.version, FORCE, record.key_ptr()) };
                         drop(_stripe);
                         drop(_guard);
-                        return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                        return Outcome::Done(self.wait_wal_lsn_releasing_old(
+                            slot_id,
+                            lsn,
+                            hash,
+                            pending_marked,
+                        ));
                     }
                     return Outcome::Done(Status::Ok);
                 }
@@ -1214,20 +1323,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             unsafe { record.initialize_tombstone(info, ctx, value_size) };
             guard.disarm();
             if let Some(wal) = self.active_wal() {
-                // SAFETY: `new_address` was just allocated and published under our epoch.
-                if let Some(lsn) = unsafe {
-                    self.publish_appended_delete_wal(
-                        wal,
-                        slot,
-                        new_address,
-                        refreshed,
-                        mode.version,
-                        FORCE,
-                        hash,
-                    )
-                } {
+                if let Some(lsn) = self.publish_appended_wal_record(
+                    wal,
+                    slot,
+                    new_address,
+                    refreshed,
+                    hash,
+                    |rec| {
+                        // SAFETY: `new_address` was just allocated and published under our epoch.
+                        unsafe { wal.enqueue_delete(mode.version, FORCE, rec.key_ptr()) }
+                    },
+                ) {
                     drop(_guard);
-                    return Outcome::Done(self.wait_wal_lsn_unprotected(slot_id, lsn));
+                    return Outcome::Done(self.wait_wal_lsn_releasing_old(
+                        slot_id,
+                        lsn,
+                        hash,
+                        pending_marked,
+                    ));
                 }
             } else if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
                 return Outcome::Done(Status::Ok);

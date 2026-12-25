@@ -419,6 +419,9 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 .persistent
                 .as_ref()
                 .ok_or(Status::InvalidArgument)?;
+            if self.inner.hot.has_poisoned_wal() {
+                return Err(Status::IoError);
+            }
             if !self.inner.ready || self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
                 return Err(Status::Aborted);
             }
@@ -708,9 +711,9 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         config: F2Config,
         wal_config: crate::wal::WalConfig,
     ) -> io::Result<(Self, crate::wal::WalRecoverySummary)> {
-        use crate::codec::wire::invalid;
-        use crate::store::wal_hook::{map_status, status_to_io_error};
-        use crate::types::wal_codec::{WalReplayDelete, WalReplayUpsert};
+        use crate::store::wal_hook::{
+            decode_wal_replay_delete, decode_wal_replay_upsert, map_status, status_to_io_error,
+        };
         use crate::wal::{WalEngine, WalOpKind, WalRecoverySummary};
 
         config.validate()?;
@@ -738,10 +741,12 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
                         "F2Kv checkpoint recovery failed",
                     )?;
                     let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
-                    let cut_lsn = wal_state
-                        .manifest_checkpoint
-                        .filter(|m| m.log_token == tok && m.committed_version == hot_ver)
-                        .map_or(0, |m| m.cut_lsn);
+                    // Preserve `manifest_checkpoint.cut_lsn` even when a newer joint
+                    // checkpoint (e.g. crash right after `f2-checkpoints` publish or a
+                    // C++ FASTER post-`Recover` version-0 checkpoint) superseded the
+                    // manifest token: every record `<= m.cut_lsn` was already captured
+                    // in the ancestor checkpoint.
+                    let cut_lsn = wal_state.manifest_checkpoint.map_or(0, |m| m.cut_lsn);
                     (Some(tok), Some(hot_ver), cut_lsn)
                 }
                 Err(Status::NotFound) => (None, None, 0),
@@ -754,11 +759,11 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
             }
         };
 
-        let replayed_records = {
+        let replay_outcome = {
             let hot_mem_only = store.inner.hot_memory_only;
             let hot_compact_span = store.inner.hot.hlog().frames().saturating_sub(3).max(1);
             let mut session = Some(store.start_session());
-            let count = wal_state.replay(committed_hot_ver, skip_lsn, &mut |rec| {
+            let outcome = wal_state.replay(committed_hot_ver, skip_lsn, &mut |rec| {
                 // When the hot tier is backed by `NullDevice` (`hot_dir` empty),
                 // migrate full hot pages to the persistent cold store before
                 // `HybridLog::head` can evict live replayed records into `NullDevice`.
@@ -784,9 +789,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
                 let s = session.as_mut().expect("active F2 WAL replay session");
                 match rec.kind {
                     WalOpKind::Upsert => {
-                        let Some(mut ctx) = WalReplayUpsert::<K, V>::new(rec.key, rec.value) else {
-                            return Err(invalid("corrupt WAL upsert key/value payload"));
-                        };
+                        let mut ctx = decode_wal_replay_upsert::<K, V>(rec.key, rec.value)?;
                         let status = s.upsert(&mut ctx, rec.lsn);
                         if status != Status::Ok {
                             return Err(status_to_io_error(status, "F2 WAL upsert replay failed"));
@@ -794,9 +797,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
                         Ok(())
                     }
                     WalOpKind::Delete { .. } => {
-                        let Some(ctx) = WalReplayDelete::<K>::new(rec.key) else {
-                            return Err(invalid("corrupt WAL delete key payload"));
-                        };
+                        let ctx = decode_wal_replay_delete::<K>(rec.key)?;
                         let status = s.delete(&ctx, rec.lsn);
                         if !matches!(status, Status::Ok | Status::NotFound) {
                             return Err(status_to_io_error(status, "F2 WAL delete replay failed"));
@@ -808,12 +809,16 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
             if let Some(mut s) = session {
                 s.complete_pending(true);
             }
-            count
+            outcome
         };
+        store
+            .inner
+            .hot
+            .advance_rest_version_at_least(replay_outcome.min_next_version);
 
         let engine = Arc::new(wal_state.engine);
         let durable_lsn = engine.durable_lsn();
-        store.inner.hot.install_wal_engine(engine, false, true);
+        store.inner.hot.install_wal_engine(engine, false);
         if store.inner.hot_compaction.is_some() || store.inner.cold_compaction.is_some() {
             store.start_background_compaction();
         }
@@ -822,7 +827,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
             WalRecoverySummary {
                 checkpoint_index_token: recovered_tok,
                 checkpoint_log_token: recovered_tok,
-                replayed_records,
+                replayed_records: replay_outcome.replayed_records,
                 durable_lsn,
             },
         ))
@@ -836,6 +841,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         }
         if self.persistent.is_none() {
             return Err(Status::InvalidArgument);
+        }
+        if self.hot.has_poisoned_wal() {
+            return Err(Status::IoError);
         }
         let started_at = Instant::now();
         #[cfg(feature = "stats")]
@@ -930,6 +938,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
+        self.hot.prepare_wal_checkpoint_commit(wal_cut_lsn)?;
         p.publish_checkpoint(&catalog, rollback)?;
         let _ = self
             .hot
@@ -1087,6 +1096,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .persistent
             .as_ref()
             .expect("concurrent checkpoint requires persistent F2");
+        if self.hot.has_poisoned_wal() {
+            return Err(Status::IoError);
+        }
         let hot_dirs = self
             .hot
             .checkpoint_dirs()
@@ -1275,6 +1287,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
+        self.hot.prepare_wal_checkpoint_commit(wal_cut_lsn)?;
         p.publish_checkpoint(&catalog, rollback)?;
         let _ = self.hot.commit_wal_checkpoint(
             joint_token,
