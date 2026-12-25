@@ -141,7 +141,22 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// fresh/memory-hot stores, or after `recover()` succeeds) and stops cleanly
     /// on `Drop`.
     pub fn open(config: F2Config) -> io::Result<Self> {
+        let store = Self::open_without_bg(config)?;
+        if store.inner.ready
+            && (store.inner.hot_compaction.is_some() || store.inner.cold_compaction.is_some())
+        {
+            store.start_background_compaction();
+        }
+        Ok(store)
+    }
+
+    fn open_without_bg(config: F2Config) -> io::Result<Self> {
         config.validate()?;
+        let dirs = open_directories(&config, false)?;
+        Self::open_without_bg_resolved(config, dirs)
+    }
+
+    fn open_without_bg_resolved(config: F2Config, dirs: ResolvedF2Dirs) -> io::Result<Self> {
         let effective_max_sessions = if config.max_sessions == 0 {
             MAX_SLOTS
         } else {
@@ -152,7 +167,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         } else {
             config.max_completed_sessions
         };
-        let (catalog_root, hot_path, cold) = open_directories(&config)?;
+        let ResolvedF2Dirs {
+            catalog_root,
+            hot_dir: hot_path,
+            cold_dir: cold,
+        } = dirs;
         let hot_memory_only = hot_path.is_none();
         let (persistence, ready, hot) = match hot_path {
             Some(hot_dir) => {
@@ -203,13 +222,14 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 max_sessions: effective_max_sessions,
             },
         )?;
-        Ok(Self::finish_open(
+        Ok(Self::finish_open_with_bg(
             hot,
             cold,
             persistence,
             ready,
             hot_memory_only,
             &config,
+            false,
         ))
     }
 
@@ -243,7 +263,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             if config.root.as_os_str().is_empty() {
                 (None, true, true, None, None)
             } else {
-                let (catalog_root, hot_path, cold) = open_directories(&config)?;
+                let ResolvedF2Dirs {
+                    catalog_root,
+                    hot_dir: hot_path,
+                    cold_dir: cold,
+                } = open_directories(&config, false)?;
                 match hot_path {
                     Some(hot_dir) => {
                         let persistence = Persistence::new(catalog_root, effective_max_completed);
@@ -305,6 +329,18 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         hot_memory_only: bool,
         config: &F2Config,
     ) -> Self {
+        Self::finish_open_with_bg(hot, cold, persistence, ready, hot_memory_only, config, true)
+    }
+
+    fn finish_open_with_bg(
+        hot: FasterKv<K, V>,
+        cold: ColdStore<K, V>,
+        persistence: Option<Persistence>,
+        ready: bool,
+        hot_memory_only: bool,
+        config: &F2Config,
+        start_bg: bool,
+    ) -> Self {
         let mut store = Self::new(hot, cold);
         {
             let core = store.core_mut();
@@ -320,7 +356,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 core.cold_budget.store(c.log_size_budget, Ordering::Relaxed);
             }
         }
-        if ready && (config.hot_compaction.is_some() || config.cold_compaction.is_some()) {
+        if start_bg
+            && ready
+            && (config.hot_compaction.is_some() || config.cold_compaction.is_some())
+        {
             store.start_background_compaction();
         }
         store
@@ -393,6 +432,9 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 .persistent
                 .as_ref()
                 .ok_or(Status::InvalidArgument)?;
+            if self.inner.hot.has_poisoned_wal() {
+                return Err(Status::IoError);
+            }
             if !self.inner.ready || self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
                 return Err(Status::Aborted);
             }
@@ -670,6 +712,157 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     }
 }
 
+impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K, V> {
+    /// Opens a two-tier `F2Kv` store with the sidecar Group-Commit WAL enabled,
+    /// automatically discovering and recovering the latest joint checkpoint (if
+    /// any) and replaying all post-checkpoint committed WAL records into the hot
+    /// tier so zero acknowledged writes are lost across crashes or power loss (`RPO = 0`).
+    ///
+    /// Custom `Key` and `Value` types used without WAL do **not** need to
+    /// implement [`crate::types::WalCodec`].
+    pub fn open_with_wal(
+        config: F2Config,
+        wal_config: crate::wal::WalConfig,
+    ) -> io::Result<(Self, crate::wal::WalRecoverySummary)> {
+        use crate::store::wal_hook::{
+            check_wal_replay_delete, check_wal_replay_upsert, decode_wal_replay_delete,
+            decode_wal_replay_upsert, map_status, status_to_io_error,
+        };
+        use crate::wal::{WalEngine, WalOpKind, WalRecoverySummary};
+
+        config.validate()?;
+        wal_config.validate()?;
+        let wal_dir = if let Some(dir) = &wal_config.dir {
+            dir.clone()
+        } else if !config.root.as_os_str().is_empty() {
+            config.root.join("wal")
+        } else if !config.hot_dir.as_os_str().is_empty() {
+            config.hot_dir.join("wal")
+        } else {
+            config.cold_dir.join("wal")
+        };
+
+        // Durably create and sync all F2 storage directories (`root`, `cold`,
+        // `cold-index`, `hot`, and every missing ancestor up to their existing
+        // filesystem parents) BEFORE opening any `FileDevice` (which runs plain
+        // `fs::create_dir_all`) or `WalEngine::open`, so joint checkpoints and
+        // WAL pruning cannot lose newly created ancestor directory entries on
+        // power loss even when `WalConfig::dir` lives outside `F2Config::root`.
+        let dirs = open_directories(&config, true)?;
+        let mut wal_state = WalEngine::open(wal_dir, &wal_config)?;
+        let mut store = Self::open_without_bg_resolved(config, dirs)?;
+
+        let (recovered_tok, committed_hot_ver, skip_lsn) = if store.inner.hot_memory_only {
+            (None, None, 0)
+        } else {
+            match store.latest_checkpoint() {
+                Ok(tok) => {
+                    map_status(
+                        store.core_mut().recover_inner(tok),
+                        "F2Kv checkpoint recovery failed",
+                    )?;
+                    let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
+                    // Preserve `manifest_checkpoint.cut_lsn` when a newer Rust joint
+                    // checkpoint superseded `manifest_checkpoint` (`hot_ver > m.committed_version`),
+                    // or skip up to `wal_state.engine.durable_lsn()` when an external C++
+                    // FASTER `Recover` reset CPR `version` backwards (`hot_ver <= m.committed_version`)
+                    // and published a newer joint checkpoint `tok != m.log_token`, so stale
+                    // pre-C++ `Phase::Prepare` frames (`lsn > m.cut_lsn`) never overwrite C++.
+                    let cut_lsn = match wal_state.manifest_checkpoint {
+                        Some(m)
+                            if tok != m.log_token
+                                && (hot_ver.wrapping_sub(m.committed_version) as i32) <= 0 =>
+                        {
+                            wal_state.engine.durable_lsn()
+                        }
+                        Some(m) => m.cut_lsn,
+                        None => 0,
+                    };
+                    (Some(tok), Some(hot_ver), cut_lsn)
+                }
+                Err(Status::NotFound) => (None, None, 0),
+                Err(status) => {
+                    return Err(status_to_io_error(
+                        status,
+                        "F2Kv latest checkpoint discovery failed",
+                    ));
+                }
+            }
+        };
+
+        let replay_outcome = {
+            let hot_mem_only = store.inner.hot_memory_only;
+            let hot_compact_span = store.inner.hot.hlog().frames().saturating_sub(3).max(1);
+            let mut session = Some(store.start_session());
+            let outcome = wal_state.replay(committed_hot_ver, skip_lsn, &mut |rec| {
+                // When the hot tier is backed by `NullDevice` (`hot_dir` empty),
+                // migrate full hot pages to the persistent cold store before
+                // `HybridLog::head` can evict live replayed records into `NullDevice`.
+                if hot_mem_only {
+                    let hot = &store.inner.hot;
+                    let begin_page = hot.begin_address().page();
+                    let tail_page = hot.tail_address().page();
+                    if tail_page.saturating_sub(begin_page) >= hot_compact_span {
+                        session.take();
+                        let cutoff = crate::types::address::Address::new(tail_page, 0);
+                        hot.shift_read_only_to(cutoff);
+                        map_status(hot.wait_for_flushes(), "F2 hot WAL replay flush failed")?;
+                        let safe = hot.safe_read_only_address().min(cutoff);
+                        if safe > hot.begin_address() {
+                            let _ = map_status(
+                                store.compact_hot(safe, 1),
+                                "F2 hot WAL replay compaction failed",
+                            )?;
+                        }
+                        session = Some(store.start_session());
+                    }
+                }
+                let s = session.as_mut().expect("active F2 WAL replay session");
+                match rec.kind {
+                    WalOpKind::Upsert => {
+                        let mut ctx = decode_wal_replay_upsert::<K, V>(rec.key, rec.value)?;
+                        check_wal_replay_upsert(
+                            s.upsert(&mut ctx, rec.lsn),
+                            "F2 WAL upsert replay failed",
+                        )
+                    }
+                    WalOpKind::Delete { .. } => {
+                        let ctx = decode_wal_replay_delete::<K>(rec.key)?;
+                        check_wal_replay_delete(
+                            s.delete(&ctx, rec.lsn),
+                            "F2 WAL delete replay failed",
+                        )
+                    }
+                }
+            })?;
+            if let Some(mut s) = session {
+                s.complete_pending(true);
+            }
+            outcome
+        };
+        store
+            .inner
+            .hot
+            .advance_rest_version_at_least(replay_outcome.min_next_version);
+
+        let engine = Arc::new(wal_state.engine);
+        let durable_lsn = engine.durable_lsn();
+        store.inner.hot.install_wal_engine(engine, false);
+        if store.inner.hot_compaction.is_some() || store.inner.cold_compaction.is_some() {
+            store.start_background_compaction();
+        }
+        Ok((
+            store,
+            WalRecoverySummary {
+                checkpoint_index_token: recovered_tok,
+                checkpoint_log_token: recovered_tok,
+                replayed_records: replay_outcome.replayed_records,
+                durable_lsn,
+            },
+        ))
+    }
+}
+
 impl<K: Key, V: Value> F2KvCore<K, V> {
     fn checkpoint_inner(&mut self) -> Result<Guid, Status> {
         if !self.ready {
@@ -677,6 +870,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         }
         if self.persistent.is_none() {
             return Err(Status::InvalidArgument);
+        }
+        if self.hot.has_poisoned_wal() {
+            return Err(Status::IoError);
         }
         let started_at = Instant::now();
         #[cfg(feature = "stats")]
@@ -736,6 +932,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             dirs: [hot_dirs, cold_dirs, index_dirs],
             published: false,
         };
+        let wal_cut_lsn = self.hot.wal_assigned_lsn().unwrap_or(0);
         let hot_token = checkpoint_hot(&self.hot, token, extra_sessions.clone())?;
         let cold_token = self
             .cold
@@ -770,7 +967,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
+        self.hot.prepare_wal_checkpoint_commit(wal_cut_lsn)?;
         p.publish_checkpoint(&catalog, rollback)?;
+        let _ = self
+            .hot
+            .commit_wal_checkpoint(token, token, hot.version as u32, wal_cut_lsn);
         p.sessions
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
@@ -924,6 +1125,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .persistent
             .as_ref()
             .expect("concurrent checkpoint requires persistent F2");
+        if self.hot.has_poisoned_wal() {
+            return Err(Status::IoError);
+        }
         let hot_dirs = self
             .hot
             .checkpoint_dirs()
@@ -960,6 +1164,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             entries: session_snapshot.merge(std::iter::empty()).priority_ordered,
             max_total: session_snapshot.max_completed,
         };
+        let wal_cut_lsn = self.hot.wal_assigned_lsn().unwrap_or(0);
         let core_cb = self.clone();
         let hot_token = self.hot.run_cpr_checkpoint_blocking_with_token(
             Some(joint_token),
@@ -1111,7 +1316,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
+        self.hot.prepare_wal_checkpoint_commit(wal_cut_lsn)?;
         p.publish_checkpoint(&catalog, rollback)?;
+        let _ = self.hot.commit_wal_checkpoint(
+            joint_token,
+            joint_token,
+            hot_component.version as u32,
+            wal_cut_lsn,
+        );
         p.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1358,11 +1570,21 @@ impl Drop for CheckpointRollback<'_> {
     }
 }
 
-fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<PathBuf>, PathBuf)> {
-    fn directory(path: &Path) -> io::Result<PathBuf> {
-        fs::create_dir_all(path)?;
+struct ResolvedF2Dirs {
+    catalog_root: Option<PathBuf>,
+    hot_dir: Option<PathBuf>,
+    cold_dir: PathBuf,
+}
+
+fn open_directories(config: &F2Config, durable: bool) -> io::Result<ResolvedF2Dirs> {
+    let directory = |path: &Path| -> io::Result<PathBuf> {
+        if durable {
+            crate::wal::create_dir_all_durable(path)?;
+        } else {
+            fs::create_dir_all(path)?;
+        }
         path.canonicalize()
-    }
+    };
     fn validate_relative(requested: &Path) -> io::Result<()> {
         let reserved = ["f2-checkpoints", "f2-checkpoints.tmp"];
         if requested.as_os_str().is_empty()
@@ -1402,18 +1624,24 @@ fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<Pa
                 "F2 hot and cold storage directories must not overlap",
             ));
         }
-        return Ok((None, hot, cold));
+        return Ok(ResolvedF2Dirs {
+            catalog_root: None,
+            hot_dir: hot,
+            cold_dir: cold,
+        });
     }
 
-    let root = directory(&config.root)?;
     validate_relative(&config.cold_dir)?;
+    if !config.hot_dir.as_os_str().is_empty() {
+        validate_relative(&config.hot_dir)?;
+    }
+    let root = directory(&config.root)?;
     let cold = directory(&root.join(&config.cold_dir))?;
     let _index = directory(&cold.join("cold-index"))?;
 
     let hot = if config.hot_dir.as_os_str().is_empty() {
         None
     } else {
-        validate_relative(&config.hot_dir)?;
         Some(directory(&root.join(&config.hot_dir))?)
     };
 
@@ -1434,7 +1662,11 @@ fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<Pa
             "F2 storage directories must be separate children of the root",
         ));
     }
-    Ok((Some(root), hot, cold))
+    Ok(ResolvedF2Dirs {
+        catalog_root: Some(root),
+        hot_dir: hot,
+        cold_dir: cold,
+    })
 }
 
 fn hot_checkpoint_tokens(hot_dir: &Path) -> io::Result<Vec<Guid>> {

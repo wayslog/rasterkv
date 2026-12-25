@@ -22,5 +22,7 @@ RasterKV 是 FASTER 的 Rust 实现，按 FASTER C++ 契约重写，性能目标
 | [ADR 0006](adr/0006-persistence-checksums-and-corruption-hardening.md) | `RASTER*` 持久化 CRC32C 校验和、索引条目校验与日志链损坏防御边界 |
 | [ADR 0007](adr/0007-async-observability-and-edge-parity.md) | 运行时无关 Future、tracing/stats 可观测性、refresh 回调与边角裁决 |
 | [ADR 0008](adr/0008-layered-module-architecture-and-clean-crate-surface.md) | 自底向上分层模块架构、收敛公共 crate 表面与内部设备测试接缝 |
+| [ADR 0009](adr/0009-cpp-faster-binary-compatibility.md) | 与上游 C++ FASTER 单层及 F2 多层的 100% 零转换双向二进制兼容 |
+| [ADR 0010](adr/0010-sidecar-group-commit-wal.md) | 旁路批次 `fdatasync` 组提交 WAL 与非侵入式 `WalCodec` |
 
 01–04 首先说明当前 Rust 实现，再保留对 FASTER C++ 固定提交 `321d872eabda6a0345c8bd76419f89723ed864ae` 的历史源码调研；其中 `cc/` 路径相对于 FASTER 根目录。

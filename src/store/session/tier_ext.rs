@@ -338,7 +338,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         expected: Address,
         source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> Outcome {
+    ) -> (Outcome, Option<u64>) {
         // SAFETY: caller upholds source pointer validity.
         unsafe {
             self.store.insert_rmw_if_head(
@@ -581,7 +581,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         self.entry_mode(self.pending.get(id).expect("pending entry"))
     }
 
-    pub(crate) fn reset_pending_version(&mut self, id: u64) {
+    pub(crate) fn release_pending_old_lock(&mut self, id: u64) {
         let entry = self.pending.get_mut(id).expect("pending entry");
         if entry.marked {
             let locks = self
@@ -591,6 +591,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             locks.unlock_old(entry.op.hash());
             entry.marked = false;
         }
+    }
+
+    pub(crate) fn reset_pending_version(&mut self, id: u64) {
+        self.release_pending_old_lock(id);
+        let entry = self.pending.get_mut(id).expect("pending entry");
         entry.version = self.version;
     }
 }

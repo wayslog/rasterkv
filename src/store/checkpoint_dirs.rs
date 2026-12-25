@@ -168,19 +168,14 @@ impl CheckpointDirs {
 
     /// Scans `index-checkpoints` and `cpr-checkpoints` for existing committed
     /// checkpoints, returning:
-    /// 1. `latest_committed_begin`: the `log_begin_address` of the highest-ranked
-    ///    recoverable `(IndexMetadata, LogMetadata)` pair on disk, used to guard
-    ///    against premature physical HLog segment deletion before a newer
-    ///    checkpoint commits.
+    /// 1. `latest_pair`: the highest-ranked recoverable [`CommittedCheckpointPair`].
     /// 2. `latest_index`: `(index_token, version, log_begin_address)` of the most
-    ///    advanced valid `IndexMetadata`, used to pair a subsequent
-    ///    `checkpoint_hybrid_log`.
+    ///    advanced valid `IndexMetadata`.
     pub(crate) fn scan_committed_checkpoints(
         &self,
-    ) -> (Option<Address>, Option<(Guid, u32, Address)>) {
-        type CheckpointRank = (Address, Address, u32);
+    ) -> (Option<CommittedCheckpointPair>, Option<IndexCheckpointInfo>) {
         let mut index_metas = Vec::new();
-        let mut latest_index: Option<(CheckpointRank, (Guid, u32, Address))> = None;
+        let mut latest_index: Option<(CheckpointRank, IndexCheckpointInfo)> = None;
         for (tok, dir) in Self::list_token_dirs(&self.root.join("index-checkpoints")) {
             let Ok(meta) = IndexMetadata::read(&dir) else {
                 continue;
@@ -194,12 +189,19 @@ impl CheckpointDirs {
                 meta.version,
             );
             if latest_index.is_none_or(|(best, _)| rank > best) {
-                latest_index = Some((rank, (tok, meta.version, meta.log_begin_address)));
+                latest_index = Some((
+                    rank,
+                    IndexCheckpointInfo {
+                        token: tok,
+                        version: meta.version,
+                        log_begin_address: meta.log_begin_address,
+                    },
+                ));
             }
             index_metas.push((tok, meta));
         }
 
-        let mut best_pair: Option<((Address, Address, u32), Address)> = None;
+        let mut best_pair: Option<(CheckpointRank, CommittedCheckpointPair)> = None;
         for (tok, log_dir) in Self::list_token_dirs(&self.root.join("cpr-checkpoints")) {
             let Ok(log) = LogMetadata::read(&log_dir) else {
                 continue;
@@ -214,7 +216,6 @@ impl CheckpointDirs {
                         && idx.version == log.version
                         && idx.checkpoint_start_address <= log.final_address
                 })
-                .map(|(_, idx)| idx)
                 .or_else(|| {
                     index_metas
                         .iter()
@@ -225,20 +226,81 @@ impl CheckpointDirs {
                         .max_by_key(|(_, idx)| {
                             (idx.checkpoint_start_address, idx.log_begin_address)
                         })
-                        .map(|(_, idx)| idx)
                 });
-            let Some(idx) = paired_idx else {
+            let Some(&(idx_tok, ref idx)) = paired_idx else {
                 continue;
             };
-            let rank = (log.final_address, idx.log_begin_address, log.version);
+            let pair = CommittedCheckpointPair {
+                index_token: idx_tok,
+                log_token: tok,
+                version: log.version,
+                log_begin_address: idx.log_begin_address,
+                final_address: log.final_address,
+            };
+            let rank = pair.rank();
             if best_pair.is_none_or(|(best, _)| rank > best) {
-                best_pair = Some((rank, idx.log_begin_address));
+                best_pair = Some((rank, pair));
             }
         }
 
         (
-            best_pair.map(|(_, begin)| begin),
+            best_pair.map(|(_, info)| info),
             latest_index.map(|(_, info)| info),
         )
+    }
+
+    pub(crate) fn latest_committed_pair(&self) -> Option<CommittedCheckpointPair> {
+        self.scan_committed_checkpoints().0
+    }
+
+    /// Reads and validates a specific `(index_token, log_token)` committed pair
+    /// on disk, returning `None` if either component was pruned or invalid.
+    pub(crate) fn read_committed_pair(
+        &self,
+        index_token: Guid,
+        log_token: Guid,
+    ) -> Option<CommittedCheckpointPair> {
+        let idx = IndexMetadata::read(&self.index(index_token)).ok()?;
+        let log_dir = self.log(log_token);
+        let log = LogMetadata::read(&log_dir).ok()?;
+        if idx.version != log.version
+            || idx.log_begin_address > idx.checkpoint_start_address
+            || idx.checkpoint_start_address > log.final_address
+            || !log.session_serials(&log_dir).all(|res| res.is_ok())
+        {
+            return None;
+        }
+        Some(CommittedCheckpointPair {
+            index_token,
+            log_token,
+            version: log.version,
+            log_begin_address: idx.log_begin_address,
+            final_address: log.final_address,
+        })
+    }
+}
+
+pub(crate) type CheckpointRank = (Address, Address, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexCheckpointInfo {
+    pub(crate) token: Guid,
+    pub(crate) version: u32,
+    pub(crate) log_begin_address: Address,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommittedCheckpointPair {
+    pub(crate) index_token: Guid,
+    pub(crate) log_token: Guid,
+    pub(crate) version: u32,
+    pub(crate) log_begin_address: Address,
+    pub(crate) final_address: Address,
+}
+
+impl CommittedCheckpointPair {
+    #[inline]
+    pub(crate) fn rank(&self) -> CheckpointRank {
+        (self.final_address, self.log_begin_address, self.version)
     }
 }

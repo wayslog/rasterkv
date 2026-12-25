@@ -359,11 +359,11 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             holds_old: old_lock.is_armed(),
             ..self.hot().mode()
         };
-        let outcome = {
+        let (outcome, wal_lsn) = {
             let _cut = self.hot_cut.read().unwrap_or_else(PoisonError::into_inner);
             self.with_hot(|hot| {
                 if hot.store().hlog().begin.load() != expected.begin {
-                    return Outcome::Done(Status::Aborted);
+                    return (Outcome::Done(Status::Aborted), None);
                 }
                 let source = words
                     .as_mut()
@@ -384,7 +384,13 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 }
             })
         };
-        // `_cut` is released before any shift, suspension, or retry.
+        // `_cut` and any `Phase::Prepare` old-side lock are released before
+        // waiting on WAL `fdatasync`, shift, or suspension.
+        let outcome = self.finish_routed_wal_sync(outcome, wal_lsn, |this| {
+            if old_lock.disarm() {
+                this.with_hot(|hot| hot.unlock_old_for_routed(ctx.key_hash()));
+            }
+        });
         if matches!(outcome, Outcome::Done(_)) {
             self.recycle_rmw_buffer(words.take());
         }
@@ -604,7 +610,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             }
                         }
                     }
-                    let outcome = {
+                    let (outcome, wal_lsn) = {
                         let mut guard = FinishEntryOnUnwind {
                             session: self,
                             entry_id,
@@ -615,9 +621,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             .hot_cut
                             .read()
                             .unwrap_or_else(PoisonError::into_inner);
-                        let outcome = guard.session.with_hot(|hot| {
+                        let (outcome, wal_lsn) = guard.session.with_hot(|hot| {
                             if hot.store().hlog().begin.load() != expected.begin {
-                                return Outcome::Done(Status::Aborted);
+                                return (Outcome::Done(Status::Aborted), None);
                             }
                             let mode = hot.entry_mode_by_id(entry_id);
                             let source = words
@@ -629,7 +635,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
                             // provenance for `V` with `UnsafeCell` and inline tails) that
                             // stays live through the append.
-                            let outcome = unsafe {
+                            let res = unsafe {
                                 hot.insert_rmw_if_head(
                                     ctx,
                                     mode,
@@ -643,12 +649,16 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             if inv != 0 {
                                 hot.add_entry_invalidations(entry_id, inv);
                             }
-                            outcome
+                            res
                         });
                         guard.armed = false;
-                        outcome
+                        (outcome, wal_lsn)
                     };
-                    // `_cut` is released before any retry, shift, or hot restart.
+                    // `_cut` and any `Phase::Prepare` old-side lock are released
+                    // before waiting on WAL `fdatasync`, retry, shift, or hot restart.
+                    let outcome = self.finish_routed_wal_sync(outcome, wal_lsn, |this| {
+                        this.with_hot(|hot| hot.release_pending_old_lock(entry_id));
+                    });
                     if matches!(outcome, Outcome::Done(_)) {
                         self.recycle_rmw_buffer(words.take());
                     }
@@ -730,6 +740,22 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     }
                 }
             }
+        }
+    }
+
+    #[inline]
+    fn finish_routed_wal_sync(
+        &mut self,
+        outcome: Outcome,
+        wal_lsn: Option<u64>,
+        release_old: impl FnOnce(&mut Self),
+    ) -> Outcome {
+        if wal_lsn.is_some() && matches!(outcome, Outcome::Done(s) if s != Status::Aborted) {
+            release_old(self);
+        }
+        match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
+            Ok(()) => outcome,
+            Err(err) => Outcome::Done(err),
         }
     }
 

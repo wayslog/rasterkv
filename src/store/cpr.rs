@@ -315,6 +315,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .checkpoint_dir_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.has_poisoned_wal() {
+            return None;
+        }
         let rest = self.state.load();
         if rest.phase != Phase::Rest || rest.action != Action::None {
             return None;
@@ -338,6 +341,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if action != Action::CheckpointIndex {
             self.cpr_start_tail
                 .store(start_tail.max(self.hlog.head.load()));
+            self.capture_wal_checkpoint_cut();
         }
         self.cpr_log_committed.store(false, Ordering::Release);
         self.epoch.reset_phase_finished();
@@ -784,11 +788,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             let commit_ok = if let Some(mut meta) = log_meta {
                 let log_dir = dirs.log(token);
-                let extra_ok =
-                    extra_sessions.append_to(&mut meta, |rec| rec.write_file_synced(&log_dir));
+                let wal_ok = self.prepare_wal_before_checkpoint_commit();
+                let extra_ok = wal_ok
+                    && extra_sessions.append_to(&mut meta, |rec| rec.write_file_synced(&log_dir));
                 extra_ok
                     && self.hlog.sync_device().is_ok()
                     && dirs.sync_parents().is_ok()
+                    && !self.has_poisoned_wal()
                     && meta.write(&log_dir).is_ok()
             } else {
                 false
@@ -798,26 +804,28 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             } else if self.external_index_buckets.is_none() {
                 // Serialize against concurrent `prune_checkpoints_except` (`checkpoint_dir_gate`
                 // -> `last_index_checkpoint`; `cpr` lock was already released above) so a paired
-                // `checkpoint_hybrid_log` never releases deferred truncation after its paired
-                // index checkpoint has been pruned.
+                // `checkpoint_hybrid_log` never releases deferred truncation or advances the WAL
+                // manifest after its paired index checkpoint has been pruned.
                 let _dir_gate = self
                     .checkpoint_dir_gate
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let committed_begin = match action {
-                    Action::CheckpointFull => Some(index_begin),
+                let committed_pair = match action {
+                    Action::CheckpointFull => Some((token, index_begin)),
                     Action::CheckpointHybridLog => self
                         .last_index_checkpoint
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .and_then(|(idx_tok, ver, begin)| {
-                            (ver == log_version && dirs.index(idx_tok).join("info.dat").exists())
-                                .then_some(begin)
+                        .and_then(|idx| {
+                            (idx.version == log_version
+                                && dirs.index(idx.token).join("info.dat").exists())
+                            .then_some((idx.token, idx.log_begin_address))
                         }),
                     _ => None,
                 };
-                if let Some(new_floor) = committed_begin {
+                if let Some((idx_tok, new_floor)) = committed_pair {
                     self.release_deferred_truncation(new_floor);
+                    self.commit_wal_checkpoint_auto(idx_tok, token, log_version);
                 }
             }
             guard.armed = false;
@@ -836,20 +844,26 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             _ => run.failed = true,
         }
+        if self.has_poisoned_wal() {
+            run.failed = true;
+        }
         if !run.failed {
             let dirs = self.dirs.as_ref().expect("checkpoint dir");
             let dir = dirs.index(run.token);
-            run.failed |= dirs.sync_parents().is_err() || run.index_meta.write(&dir).is_err();
+            run.failed |= dirs.sync_parents().is_err()
+                || self.has_poisoned_wal()
+                || run.index_meta.write(&dir).is_err();
         }
         if !run.failed && self.external_index_buckets.is_none() {
             *self
                 .last_index_checkpoint
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some((
-                run.token,
-                run.index_meta.version,
-                run.index_meta.log_begin_address,
-            ));
+                .unwrap_or_else(PoisonError::into_inner) =
+                Some(super::checkpoint_dirs::IndexCheckpointInfo {
+                    token: run.token,
+                    version: run.index_meta.version,
+                    log_begin_address: run.index_meta.log_begin_address,
+                });
         }
         let status = if run.failed {
             Status::IoError
@@ -892,13 +906,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             dirs.prune_except(keep)?
         };
         if self.external_index_buckets.is_none() {
-            let (floor, last_idx) = dirs.scan_committed_checkpoints();
+            let (pair, last_idx) = dirs.scan_committed_checkpoints();
             *self
                 .last_index_checkpoint
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = last_idx;
             if active_token.is_none() {
-                self.release_deferred_truncation(floor.unwrap_or(Address::MAX));
+                self.release_deferred_truncation(
+                    pair.map_or(Address::MAX, |p| p.log_begin_address),
+                );
             }
         }
         Ok(removed)

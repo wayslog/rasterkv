@@ -12,25 +12,28 @@ use crate::types::record::Layout;
 use crate::types::status::Status;
 use std::sync::atomic::Ordering;
 
+pub(crate) struct PendingRun<'a> {
+    pub slot: &'a SlotId,
+    pub mode: OpMode,
+    pub disk_pin: Option<DiskPin<'a>>,
+    pub marked: &'a mut bool,
+}
+
 pub(crate) trait PendingOp<K: Key, V: Value> {
     fn hash(&self) -> u64;
     /// Continues with the record read at the requested address, or `None` on I/O failure.
     fn resume(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
+        run: PendingRun<'_>,
         record: Option<DiskRecord>,
-        disk_pin: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step;
     /// Re-runs an operation queued with `Step::RetryLater`.
     fn retry(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
-        disk_pin: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step;
 }
@@ -113,12 +116,11 @@ impl<
     fn resume(
         &mut self,
         store: &FasterKvCore<K, V>,
-        _: &SlotId,
-        mode: OpMode,
+        run: PendingRun<'_>,
         mut disk: Option<DiskRecord>,
-        _: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
+        let mode = run.mode;
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
         let begin = self.cold_begin.unwrap_or_else(|| store.hlog.begin.load());
         let lookup = lookup(store, &self.ctx, &mut disk, begin);
@@ -177,11 +179,10 @@ impl<
     fn retry(
         &mut self,
         store: &FasterKvCore<K, V>,
-        _: &SlotId,
-        mode: OpMode,
-        disk_pin: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
+        let PendingRun { mode, disk_pin, .. } = run;
         loop {
             let truncations = store.truncations.load(Ordering::Acquire);
             let outcome = store.internal_read::<ABORT, CHECK_OCCUPIED, C>(
@@ -230,12 +231,16 @@ impl<
     fn resume(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
+        run: PendingRun<'_>,
         mut disk: Option<DiskRecord>,
-        disk_pin: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
+        let PendingRun {
+            slot,
+            mode,
+            disk_pin,
+            marked,
+        } = run;
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
         let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
             Lookup::Found(value, tombstone) => {
@@ -247,6 +252,7 @@ impl<
                         mode,
                         self.observed,
                         Some((value, tombstone)),
+                        Some(marked),
                         #[cfg(feature = "stats")]
                         invalidations,
                     )
@@ -261,6 +267,7 @@ impl<
                         mode,
                         self.observed,
                         None,
+                        Some(marked),
                         #[cfg(feature = "stats")]
                         invalidations,
                     )
@@ -285,9 +292,12 @@ impl<
         if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
             return self.retry(
                 store,
-                slot,
-                mode,
-                disk_pin,
+                PendingRun {
+                    slot,
+                    mode,
+                    disk_pin,
+                    marked,
+                },
                 #[cfg(feature = "stats")]
                 invalidations,
             );
@@ -298,16 +308,21 @@ impl<
     fn retry(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
-        disk_pin: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
+        let PendingRun {
+            slot,
+            mode,
+            disk_pin,
+            marked,
+        } = run;
         loop {
-            let outcome = store.internal_rmw::<CREATE, ABORT, C>(
+            let outcome = store.internal_rmw_pending::<CREATE, ABORT, C>(
                 slot,
                 &mut self.ctx,
                 mode,
+                marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             );
@@ -357,12 +372,16 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
     fn resume(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
+        run: PendingRun<'_>,
         mut disk: Option<DiskRecord>,
-        disk_pin: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
+        let PendingRun {
+            slot,
+            mode,
+            disk_pin,
+            marked,
+        } = run;
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
         let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
             Lookup::Found(value, tombstone) => {
@@ -374,6 +393,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
                         mode,
                         self.observed,
                         Some((value, tombstone)),
+                        Some(marked),
                         #[cfg(feature = "stats")]
                         invalidations,
                     )
@@ -388,6 +408,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
                         mode,
                         self.observed,
                         None,
+                        Some(marked),
                         #[cfg(feature = "stats")]
                         invalidations,
                     )
@@ -412,9 +433,12 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
         if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
             return self.retry(
                 store,
-                slot,
-                mode,
-                disk_pin,
+                PendingRun {
+                    slot,
+                    mode,
+                    disk_pin,
+                    marked,
+                },
                 #[cfg(feature = "stats")]
                 invalidations,
             );
@@ -425,21 +449,26 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
     fn retry(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
-        disk_pin: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
+        let PendingRun {
+            slot,
+            mode,
+            disk_pin,
+            marked,
+        } = run;
         loop {
             let hash = self.ctx.key_hash();
             self.begin = store.hlog.begin.load();
             self.head = store.index.find(hash).map_or(Address::INVALID, |s| {
                 store.skip_read_cache(s.entry.address())
             });
-            let outcome = store.internal_rmw::<false, true, C>(
+            let outcome = store.internal_rmw_pending::<false, true, C>(
                 slot,
                 &mut self.ctx,
                 mode,
+                marked,
                 #[cfg(feature = "stats")]
                 invalidations,
             );
@@ -502,10 +531,8 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingExternal {
     fn resume(
         &mut self,
         _: &FasterKvCore<K, V>,
-        _: &SlotId,
-        _: OpMode,
+        _: PendingRun<'_>,
         _: Option<DiskRecord>,
-        _: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         unreachable!("external pending ops do not issue hot disk reads")
@@ -514,16 +541,14 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingExternal {
     fn retry(
         &mut self,
         _: &FasterKvCore<K, V>,
-        _: &SlotId,
-        mode: OpMode,
-        _: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         if let Some(callback) = self.on_retry.as_mut() {
             callback();
         }
         Step::Park {
-            marked: mode.holds_old,
+            marked: run.mode.holds_old,
         }
     }
 }
@@ -540,10 +565,8 @@ impl<K: Key, V: Value, C: UpsertContext<K, V>> PendingOp<K, V> for PendingUpsert
     fn resume(
         &mut self,
         _: &FasterKvCore<K, V>,
-        _: &SlotId,
-        _: OpMode,
+        _: PendingRun<'_>,
         _: Option<DiskRecord>,
-        _: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         unreachable!("blind upserts never read the device")
@@ -552,15 +575,14 @@ impl<K: Key, V: Value, C: UpsertContext<K, V>> PendingOp<K, V> for PendingUpsert
     fn retry(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
-        _: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
-        let outcome = store.internal_upsert(
-            slot,
+        let outcome = store.internal_upsert_pending(
+            run.slot,
             &mut self.ctx,
-            mode,
+            run.mode,
+            run.marked,
             #[cfg(feature = "stats")]
             invalidations,
         );
@@ -582,10 +604,8 @@ impl<K: Key, V: Value, C: DeleteContext<K>, const FORCE: bool> PendingOp<K, V>
     fn resume(
         &mut self,
         _: &FasterKvCore<K, V>,
-        _: &SlotId,
-        _: OpMode,
+        _: PendingRun<'_>,
         _: Option<DiskRecord>,
-        _: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         unreachable!("deletes never read the device")
@@ -594,15 +614,14 @@ impl<K: Key, V: Value, C: DeleteContext<K>, const FORCE: bool> PendingOp<K, V>
     fn retry(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
-        _: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
-        let outcome = store.internal_delete::<FORCE, C>(
-            slot,
+        let outcome = store.internal_delete_pending::<FORCE, C>(
+            run.slot,
             &self.ctx,
-            mode,
+            run.mode,
+            run.marked,
             #[cfg(feature = "stats")]
             invalidations,
         );

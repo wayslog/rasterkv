@@ -249,11 +249,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             *self
                 .last_index_checkpoint
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some((
-                index_token,
-                index_meta.version,
-                index_meta.log_begin_address,
-            ));
+                .unwrap_or_else(PoisonError::into_inner) =
+                Some(super::checkpoint_dirs::IndexCheckpointInfo {
+                    token: index_token,
+                    version: index_meta.version,
+                    log_begin_address: index_meta.log_begin_address,
+                });
         }
         *self
             .continue_tokens

@@ -210,11 +210,15 @@ fn prepare_copy_transfers_old_lock_to_pending() {
         track_stats: false,
     };
     let mut retry = |mode| {
+        let mut marked = false;
         pending.retry(
             &store.inner,
-            &slot,
-            mode,
-            None,
+            PendingRun {
+                slot: &slot,
+                mode,
+                disk_pin: None,
+                marked: &mut marked,
+            },
             #[cfg(feature = "stats")]
             &mut 0,
         )
@@ -226,12 +230,16 @@ fn prepare_copy_transfers_old_lock_to_pending() {
     locks.unlock_new(key.hash());
     assert!(matches!(retry(next), Step::Read { address, marked: false, .. } if address == newer));
     assert_eq!(pending.observed, newer);
+    let mut marked = false;
     assert!(matches!(
         pending.resume(
             &store.inner,
-            &slot,
-            next,
-            None,
+            PendingRun {
+                slot: &slot,
+                mode: next,
+                disk_pin: None,
+                marked: &mut marked,
+            },
             None,
             #[cfg(feature = "stats")]
             &mut 0,
