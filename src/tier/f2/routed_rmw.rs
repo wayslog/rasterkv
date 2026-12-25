@@ -386,16 +386,11 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         };
         // `_cut` and any `Phase::Prepare` old-side lock are released before
         // waiting on WAL `fdatasync`, shift, or suspension.
-        if wal_lsn.is_some()
-            && matches!(outcome, Outcome::Done(s) if s != Status::Aborted)
-            && old_lock.disarm()
-        {
-            self.with_hot(|hot| hot.unlock_old_for_routed(ctx.key_hash()));
-        }
-        let outcome = match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
-            Ok(()) => outcome,
-            Err(err) => Outcome::Done(err),
-        };
+        let outcome = self.finish_routed_wal_sync(outcome, wal_lsn, |this| {
+            if old_lock.disarm() {
+                this.with_hot(|hot| hot.unlock_old_for_routed(ctx.key_hash()));
+            }
+        });
         if matches!(outcome, Outcome::Done(_)) {
             self.recycle_rmw_buffer(words.take());
         }
@@ -661,15 +656,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     };
                     // `_cut` and any `Phase::Prepare` old-side lock are released
                     // before waiting on WAL `fdatasync`, retry, shift, or hot restart.
-                    if wal_lsn.is_some()
-                        && matches!(outcome, Outcome::Done(s) if s != Status::Aborted)
-                    {
-                        self.with_hot(|hot| hot.release_pending_old_lock(entry_id));
-                    }
-                    let outcome = match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
-                        Ok(()) => outcome,
-                        Err(err) => Outcome::Done(err),
-                    };
+                    let outcome = self.finish_routed_wal_sync(outcome, wal_lsn, |this| {
+                        this.with_hot(|hot| hot.release_pending_old_lock(entry_id));
+                    });
                     if matches!(outcome, Outcome::Done(_)) {
                         self.recycle_rmw_buffer(words.take());
                     }
@@ -751,6 +740,22 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     }
                 }
             }
+        }
+    }
+
+    #[inline]
+    fn finish_routed_wal_sync(
+        &mut self,
+        outcome: Outcome,
+        wal_lsn: Option<u64>,
+        release_old: impl FnOnce(&mut Self),
+    ) -> Outcome {
+        if wal_lsn.is_some() && matches!(outcome, Outcome::Done(s) if s != Status::Aborted) {
+            release_old(self);
+        }
+        match self.store.hot.wait_wal_lsn_parked(wal_lsn) {
+            Ok(()) => outcome,
+            Err(err) => Outcome::Done(err),
         }
     }
 

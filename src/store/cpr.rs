@@ -816,9 +816,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         .last_index_checkpoint
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .and_then(|(idx_tok, ver, begin)| {
-                            (ver == log_version && dirs.index(idx_tok).join("info.dat").exists())
-                                .then_some((idx_tok, begin))
+                        .and_then(|idx| {
+                            (idx.version == log_version
+                                && dirs.index(idx.token).join("info.dat").exists())
+                            .then_some((idx.token, idx.log_begin_address))
                         }),
                     _ => None,
                 };
@@ -857,11 +858,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             *self
                 .last_index_checkpoint
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some((
-                run.token,
-                run.index_meta.version,
-                run.index_meta.log_begin_address,
-            ));
+                .unwrap_or_else(PoisonError::into_inner) =
+                Some(super::checkpoint_dirs::IndexCheckpointInfo {
+                    token: run.token,
+                    version: run.index_meta.version,
+                    log_begin_address: run.index_meta.log_begin_address,
+                });
         }
         let status = if run.failed {
             Status::IoError

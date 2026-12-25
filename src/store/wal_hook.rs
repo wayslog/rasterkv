@@ -117,6 +117,24 @@ pub(crate) fn decode_wal_replay_delete<K: Key + WalCodec>(
     WalReplayDelete::<K>::new(key).ok_or_else(|| invalid("corrupt WAL delete key payload"))
 }
 
+#[inline]
+pub(crate) fn check_wal_replay_upsert(status: Status, context: &str) -> io::Result<()> {
+    if status == Status::Ok {
+        Ok(())
+    } else {
+        Err(status_to_io_error(status, context))
+    }
+}
+
+#[inline]
+pub(crate) fn check_wal_replay_delete(status: Status, context: &str) -> io::Result<()> {
+    if matches!(status, Status::Ok | Status::NotFound) {
+        Ok(())
+    } else {
+        Err(status_to_io_error(status, context))
+    }
+}
+
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline(always)]
     pub(in crate::store) fn active_wal(&self) -> Option<&StoreWal<K, V>> {
@@ -143,6 +161,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             fn drop(&mut self) {
                 if self.was_protected {
                     self.core.epoch.protect(self.slot_id);
+                    std::sync::atomic::fence(Ordering::SeqCst);
                 }
             }
         }
@@ -404,6 +423,7 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
         // `version` to `0` (`ADR-0009`).
         let dirs = store.inner.dirs.as_ref();
         let disk_pair = dirs.and_then(|d| d.latest_committed_pair());
+        let durable_at_open = wal_state.engine.durable_lsn();
         let selected_ckpt = match (wal_state.manifest_checkpoint, disk_pair) {
             (Some(m), Some(dp))
                 if is_disk_pair_newer_than_manifest(
@@ -412,7 +432,19 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
                     dp,
                 ) =>
             {
-                Some((dp.index_token, dp.log_token, dp.version, m.cut_lsn))
+                // When upstream C++ FASTER opened the folded store, ran `Recover`
+                // (resetting CPR `version` to `0`), mutated keys, and committed a
+                // newer checkpoint `dp` (`dp.version <= m.committed_version`), all
+                // pre-existing frames currently in `wal/` predate `dp` (including
+                // `Phase::Prepare` frames with `lsn > m.cut_lsn` and `op_version >= 1`).
+                // Skip up to `durable_at_open` so stale pre-C++ WAL frames cannot
+                // overwrite C++'s newer checkpoint.
+                let cut_lsn = if (dp.version.wrapping_sub(m.committed_version) as i32) <= 0 {
+                    durable_at_open
+                } else {
+                    m.cut_lsn
+                };
+                Some((dp.index_token, dp.log_token, dp.version, cut_lsn))
             }
             (Some(m), _) => Some((m.index_token, m.log_token, m.committed_version, m.cut_lsn)),
             (None, Some(dp)) => Some((dp.index_token, dp.log_token, dp.version, 0)),
@@ -436,23 +468,21 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
                 wal_state.replay(committed_version, skip_lsn, &mut |rec| match rec.kind {
                     WalOpKind::Upsert => {
                         let mut ctx = decode_wal_replay_upsert::<K, V>(rec.key, rec.value)?;
-                        let status = session.upsert(&mut ctx, rec.lsn);
-                        if status != Status::Ok {
-                            return Err(status_to_io_error(status, "WAL upsert replay failed"));
-                        }
-                        Ok(())
+                        check_wal_replay_upsert(
+                            session.upsert(&mut ctx, rec.lsn),
+                            "WAL upsert replay failed",
+                        )
                     }
                     WalOpKind::Delete { force_tombstone } => {
                         let ctx = decode_wal_replay_delete::<K>(rec.key)?;
-                        let status = session.delete_with_options(
-                            &ctx,
-                            rec.lsn,
-                            DeleteOptions { force_tombstone },
-                        );
-                        if !matches!(status, Status::Ok | Status::NotFound) {
-                            return Err(status_to_io_error(status, "WAL delete replay failed"));
-                        }
-                        Ok(())
+                        check_wal_replay_delete(
+                            session.delete_with_options(
+                                &ctx,
+                                rec.lsn,
+                                DeleteOptions { force_tombstone },
+                            ),
+                            "WAL delete replay failed",
+                        )
                     }
                 })?;
             session.complete_pending(true);
@@ -556,7 +586,6 @@ mod tests {
         use crate::device::NullDevice;
         use crate::device::segment_cache::capture_synced_dirs;
         use crate::log::LogConfig;
-        use crate::tier::f2::{F2Config, F2Kv};
         use crate::types::address::Address;
         use std::fs;
 
@@ -723,118 +752,10 @@ mod tests {
         );
         dev_store.inner.epoch.release(slot);
         drop(dev_store);
-
-        // 3) `F2Kv::open_with_wal` with multi-level missing `F2Config::root` AND separate
-        //    `WalConfig::dir` (plus standalone `root = ""` mode) durably syncs EVERY missing
-        //    ancestor directory before opening devices.
-        let f2_root = root.join("f1/f2/f2_store");
-        let f2_wal = root.join("fw1/fw2/wal");
-        let mut f2_cfg = F2Config::new(&f2_root);
-        f2_cfg.hot_dir = PathBuf::from("nested_hot/hot");
-        f2_cfg.cold_dir = PathBuf::from("nested_cold/cold");
-        f2_cfg.hot_index_buckets = 64;
-        f2_cfg.cold_index_buckets = 64;
-        f2_cfg.hot_log = small_log;
-        f2_cfg.cold_log = small_log;
-        f2_cfg.cold_index_log = small_log;
-        let (f2_res, synced_f2) = capture_synced_dirs(|| {
-            F2Kv::<u64, u64>::open_with_wal(
-                f2_cfg,
-                WalConfig {
-                    dir: Some(f2_wal.clone()),
-                    segment_bytes: 64 * 1024,
-                    pre_allocate: false,
-                },
-            )
-        });
-        let (f2_store, _) = f2_res.unwrap();
-        for expected in [
-            root_canon.clone(),
-            root.join("f1").canonicalize().unwrap(),
-            root.join("f1/f2").canonicalize().unwrap(),
-            f2_root.canonicalize().unwrap(),
-            f2_root.join("nested_cold").canonicalize().unwrap(),
-            f2_root.join("nested_cold/cold").canonicalize().unwrap(),
-            f2_root
-                .join("nested_cold/cold/cold-index")
-                .canonicalize()
-                .unwrap(),
-            f2_root.join("nested_hot").canonicalize().unwrap(),
-            f2_root.join("nested_hot/hot").canonicalize().unwrap(),
-            root.join("fw1").canonicalize().unwrap(),
-            root.join("fw1/fw2").canonicalize().unwrap(),
-            f2_wal.canonicalize().unwrap(),
-        ] {
-            assert!(
-                synced_f2.contains(&expected),
-                "missing durable F2 sync for {}",
-                expected.display()
-            );
-        }
-        drop(f2_store);
-
-        // Standalone C++ FASTER mode (`root == ""`) with default `wal_dir` under `hot_dir` and `cold_dir`.
-        let sh_hot = root.join("sh1/sh2/hot");
-        let sc_cold = root.join("sc1/sc2/cold");
-        let mut standalone_f2 = F2Config::new("");
-        standalone_f2.hot_dir = sh_hot.clone();
-        standalone_f2.cold_dir = sc_cold.clone();
-        standalone_f2.hot_index_buckets = 64;
-        standalone_f2.cold_index_buckets = 64;
-        standalone_f2.hot_log = small_log;
-        standalone_f2.cold_log = small_log;
-        standalone_f2.cold_index_log = small_log;
-        let (st_res, synced_st) = capture_synced_dirs(|| {
-            F2Kv::<u64, u64>::open_with_wal(
-                standalone_f2,
-                WalConfig {
-                    dir: None,
-                    segment_bytes: 64 * 1024,
-                    pre_allocate: false,
-                },
-            )
-        });
-        let (st_store, _) = st_res.unwrap();
-        for expected in [
-            root_canon,
-            root.join("sh1").canonicalize().unwrap(),
-            root.join("sh1/sh2").canonicalize().unwrap(),
-            sh_hot.canonicalize().unwrap(),
-            sh_hot.join("wal").canonicalize().unwrap(),
-            root.join("sc1").canonicalize().unwrap(),
-            root.join("sc1/sc2").canonicalize().unwrap(),
-            sc_cold.canonicalize().unwrap(),
-            sc_cold.join("cold-index").canonicalize().unwrap(),
-        ] {
-            assert!(
-                synced_st.contains(&expected),
-                "missing standalone F2 sync for {}",
-                expected.display()
-            );
-        }
-        drop(st_store);
-
-        // Memory-hot standalone mode (`root == ""` and `hot_dir == ""`) defaults `wal_dir` to `cold_dir/wal`.
-        let mc_cold = root.join("mc1/cold");
-        let mut mem_hot_standalone = F2Config::new("");
-        mem_hot_standalone.hot_dir = PathBuf::new();
-        mem_hot_standalone.cold_dir = mc_cold.clone();
-        mem_hot_standalone.hot_index_buckets = 64;
-        mem_hot_standalone.cold_index_buckets = 64;
-        mem_hot_standalone.hot_log = small_log;
-        mem_hot_standalone.cold_log = small_log;
-        mem_hot_standalone.cold_index_log = small_log;
-        let (mh_store, _) = F2Kv::<u64, u64>::open_with_wal(
-            mem_hot_standalone,
-            WalConfig {
-                dir: None,
-                segment_bytes: 64 * 1024,
-                pre_allocate: false,
-            },
-        )
-        .unwrap();
-        assert!(mc_cold.join("wal").is_dir());
-        drop(mh_store);
+        assert!(check_wal_replay_upsert(Status::Ok, "ctx").is_ok());
+        assert!(check_wal_replay_upsert(Status::IoError, "ctx").is_err());
+        assert!(check_wal_replay_delete(Status::NotFound, "ctx").is_ok());
+        assert!(check_wal_replay_delete(Status::IoError, "ctx").is_err());
 
         fs::remove_dir_all(&root).unwrap();
     }

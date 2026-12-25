@@ -83,7 +83,8 @@ impl<K: Key, V: Value> Session<'_, K, V> {
             self.phase,
             Phase::Rest | Phase::PrepIndexCheckpoint | Phase::IndexCheckpoint
         ) && self.store.read_cache.is_none()
-            && self.store.maintenance.budget == 0;
+            && self.store.maintenance.budget == 0
+            && self.store.active_wal().is_none();
     }
 
     fn follow_state_machine(&mut self) {

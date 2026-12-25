@@ -1559,9 +1559,17 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
             "older pre-crash higher-op_version frame must never overwrite newer committed value"
         );
 
-        // Advance `committed_version >= 2` in `wal/manifest` so we can simulate C++ FASTER
-        // recovering the folded store and taking a post-`Recover` `version = 0` checkpoint.
+        // Advance `committed_version >= 2` in `wal/manifest` while logging a `Phase::Prepare`
+        // write on `"cpp-key"` (`lsn > cut_lsn`, `op_version >= 2`) before `s` shifts, so the
+        // active WAL segment retains a pre-fold frame with `lsn > m.cut_lsn` and `op_version > 0`.
         let tok_v2 = store.checkpoint(None, None).unwrap();
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"cpp-key", b"stale-prepare-v2"),
+                2
+            ),
+            Status::Ok
+        );
         s.complete_pending(true);
         assert_ne!(tok_v2, committed_tok);
     }
@@ -1713,7 +1721,7 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
     // Reboot #2: must recover `t_good` with `"fresh-f2"` (not `"stale-lazy-v2"`), then verify
     // poisoning F2's WAL rejects subsequent RAM mutations AND both `checkpoint` & `checkpoint_async`!
     {
-        let (mut f2, summary) =
+        let (f2, summary) =
             F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
         assert_eq!(summary.checkpoint_log_token, Some(t_good));
         {
@@ -1721,6 +1729,87 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
             let mut rd = BytesRead::<SpanByte>::new(b"f2-k");
             assert_eq!(s.read(&mut rd, 1), Status::Ok);
             assert_eq!(rd.bytes(), Some(b"fresh-f2".as_slice()));
+
+            // Fold a `Phase::Prepare` write `"f2-cpp" -> "stale-f2-prepare"` (`lsn > cut_lsn`,
+            // `op_version >= 2`) into a new F2 joint checkpoint so `wal/manifest` lags that LSN.
+            let _ = f2.checkpoint_async(false, None).unwrap();
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(b"f2-cpp", b"stale-f2-prepare"),
+                    2
+                ),
+                Status::Ok
+            );
+            while f2.checkpoint_phase() != rasterkv::F2CheckpointPhase::Rest {
+                s.complete_pending(false);
+                std::thread::yield_now();
+            }
+        }
+        drop(f2);
+    }
+    // Simulate C++ `F2Kv::Recover` opening the folded F2 store (leaving `f2-checkpoints` untouched
+    // at the pre-C++ catalog generation and resetting `version = 0`), overwriting
+    // `"f2-cpp" -> "from-f2-cpp-v0"`, and taking a new C++ joint checkpoint.
+    let f2_cpp_tok = {
+        let catalog_path = f2_root.join("f2-checkpoints");
+        let pre_cpp_catalog = fs::read(&catalog_path).unwrap();
+        let mut plain_f2 = F2Kv::<SpanByteKey, SpanByte>::open(make_f2()).unwrap();
+        let prev_tok = plain_f2.latest_checkpoint().unwrap();
+        plain_f2.recover(prev_tok).unwrap();
+        {
+            let mut s = plain_f2.start_session();
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(b"f2-cpp", b"from-f2-cpp-v0"),
+                    1
+                ),
+                Status::Ok
+            );
+        }
+        let tok = plain_f2.checkpoint().unwrap();
+        drop(plain_f2);
+        // Restore pre-C++ `f2-checkpoints` (since C++ FASTER never writes `f2-checkpoints`).
+        fs::write(&catalog_path, pre_cpp_catalog).unwrap();
+
+        for sub in ["hot", "cold", "cold/cold-index"] {
+            let idx_dir = f2_root
+                .join(sub)
+                .join("index-checkpoints")
+                .join(tok.to_string());
+            let mut im = rasterkv::inspect::IndexMetadata::read(&idx_dir).unwrap();
+            im.version = 0;
+            im.write(&idx_dir).unwrap();
+            let log_dir = f2_root
+                .join(sub)
+                .join("cpr-checkpoints")
+                .join(tok.to_string());
+            let mut lm = rasterkv::inspect::LogMetadata::read(&log_dir).unwrap();
+            lm.version = 0;
+            lm.write(&log_dir).unwrap();
+            for entry in fs::read_dir(&log_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.file_name().and_then(|n| n.to_str()) != Some("info.dat")
+                    && path.extension().and_then(|e| e.to_str()) == Some("dat")
+                    && fs::metadata(&path).unwrap().len() == 32
+                {
+                    let mut raw = fs::read(&path).unwrap();
+                    raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+                    fs::write(&path, raw).unwrap();
+                }
+            }
+        }
+        tok
+    };
+    {
+        let (mut f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(f2_cpp_tok));
+        assert_eq!(summary.replayed_records, 0);
+        {
+            let mut s = f2.start_session();
+            let mut rd_cpp = BytesRead::<SpanByte>::new(b"f2-cpp");
+            assert_eq!(s.read(&mut rd_cpp, 1), Status::Ok);
+            assert_eq!(rd_cpp.bytes(), Some(b"from-f2-cpp-v0".as_slice()));
 
             // Poison WAL by blocking segment 1 rotation.
             fs::create_dir_all(f2_wal_dir.join("wal.0000000000000001.log")).unwrap();

@@ -322,7 +322,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.plain {
-            self.upsert_loop::<true, false, C>(
+            self.upsert_loop::<true, false, false, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -371,7 +371,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.phase == Phase::Rest {
-            self.upsert_loop::<true, true, C>(
+            self.upsert_loop::<true, true, true, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -380,7 +380,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } else {
-            self.upsert_loop::<false, true, C>(
+            self.upsert_loop::<false, true, true, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -392,7 +392,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[inline(always)]
-    fn upsert_loop<const REST: bool, const RC: bool, C: UpsertContext<K, V>>(
+    fn upsert_loop<const REST: bool, const RC: bool, const WAL: bool, C: UpsertContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -400,12 +400,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        if self.has_poisoned_wal() {
+        if WAL && self.has_poisoned_wal() {
             return Outcome::Done(Status::IoError);
         }
         let hash = ctx.key_hash();
         loop {
-            match self.upsert_attempt::<REST, RC, C>(
+            match self.upsert_attempt::<REST, RC, WAL, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -431,7 +431,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[inline(always)]
-    fn upsert_attempt<const REST: bool, const RC: bool, C: UpsertContext<K, V>>(
+    fn upsert_attempt<const REST: bool, const RC: bool, const WAL: bool, C: UpsertContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -465,9 +465,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             && address >= read_only
             && let Some(record) = record
         {
-            let wal = self.active_wal();
+            let wal = if WAL { self.active_wal() } else { None };
             let _stripe = wal.map(|w| w.engine.lock_stripe(hash));
-            if wal.is_some() && self.skip_read_cache(slot.reload().entry.address()) != entry {
+            if WAL && wal.is_some() && self.skip_read_cache(slot.reload().entry.address()) != entry
+            {
                 return Attempt::Retry;
             }
             let info = record.info();
@@ -477,10 +478,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 && unsafe { ctx.put_atomic_ptr(record.value_ptr()) }
             {
                 // SAFETY: `record` stays protected by the session's epoch.
-                return unsafe { Self::finish_in_place_upsert(wal, mode.version, record) };
+                return unsafe { Self::finish_in_place_write::<WAL>(wal, mode.version, record) };
             }
         }
-        self.upsert_append(
+        self.upsert_append::<WAL, C>(
             slot_id,
             ctx,
             slot,
@@ -497,12 +498,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// # Safety
     /// `record` must point to a complete, published record protected by the caller's epoch.
     #[inline(always)]
-    unsafe fn finish_in_place_upsert(
+    unsafe fn finish_in_place_write<const WAL: bool>(
         wal: Option<&super::wal_hook::StoreWal<K, V>>,
         version: u32,
         record: crate::types::record::Record<K, V>,
     ) -> Attempt {
-        if let Some(wal) = wal {
+        if WAL && let Some(wal) = wal {
             // SAFETY: `record` stays protected by the session's epoch.
             let lsn = unsafe { wal.enqueue_upsert(version, record.key_ptr(), record.value_ptr()) };
             Attempt::WalSync(lsn)
@@ -535,7 +536,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// `new_address` must point to a complete, initialized, published record
     /// protected by the caller's epoch.
     #[inline(always)]
-    unsafe fn publish_appended_upsert(
+    unsafe fn publish_appended_write<const WAL: bool>(
         &self,
         slot: Slot<'_>,
         new_address: Address,
@@ -543,7 +544,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         version: u32,
         hash: impl FnOnce() -> u64,
     ) -> PublishSlot {
-        if let Some(wal) = self.active_wal() {
+        if WAL && let Some(wal) = self.active_wal() {
             match self.publish_appended_wal_record(
                 wal,
                 slot,
@@ -569,7 +570,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// update stays on the straight-line hot path.
     #[cold]
     #[inline(never)]
-    fn upsert_append<C: UpsertContext<K, V>>(
+    fn upsert_append<const WAL: bool, C: UpsertContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -585,7 +586,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
         // SAFETY: `new_address` was just allocated and published under our epoch.
         if let PublishSlot::Published { wal_lsn } = unsafe {
-            self.publish_appended_upsert(slot, new_address, refreshed, version, || ctx.key_hash())
+            self.publish_appended_write::<WAL>(slot, new_address, refreshed, version, || {
+                ctx.key_hash()
+            })
         } {
             return wal_lsn.map_or(Attempt::Done(Status::Ok), Attempt::WalSync);
         }
@@ -645,7 +648,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.plain {
-            self.rmw_loop::<true, false, CREATE, ABORT, C>(
+            self.rmw_loop::<true, false, false, CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -698,7 +701,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.phase == Phase::Rest {
-            self.rmw_loop::<true, true, CREATE, ABORT, C>(
+            self.rmw_loop::<true, true, true, CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -707,7 +710,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } else {
-            self.rmw_loop::<false, true, CREATE, ABORT, C>(
+            self.rmw_loop::<false, true, true, CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -722,6 +725,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     fn rmw_loop<
         const REST: bool,
         const RC: bool,
+        const WAL: bool,
         const CREATE: bool,
         const ABORT: bool,
         C: RmwContext<K, V>,
@@ -733,12 +737,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        if self.has_poisoned_wal() {
+        if WAL && self.has_poisoned_wal() {
             return Outcome::Done(Status::IoError);
         }
         let hash = ctx.key_hash();
         loop {
-            match self.rmw_attempt::<REST, RC, CREATE, ABORT, C>(
+            match self.rmw_attempt::<REST, RC, WAL, CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -1009,7 +1013,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         guard.disarm();
         // SAFETY: `new_address` was just allocated and published under our epoch.
         if let ret @ PublishSlot::Published { .. } = unsafe {
-            self.publish_appended_upsert(slot, new_address, refreshed, version, || ctx.key_hash())
+            self.publish_appended_write::<true>(slot, new_address, refreshed, version, || {
+                ctx.key_hash()
+            })
         } {
             return Ok(ret);
         }
@@ -1025,6 +1031,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     fn rmw_attempt<
         const REST: bool,
         const RC: bool,
+        const WAL: bool,
         const CREATE: bool,
         const ABORT: bool,
         C: RmwContext<K, V>,
@@ -1067,9 +1074,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
                 // Reuse the matching record instead of resolving its frame again.
                 if address >= read_only && gate == Gate::Normal {
-                    let wal = self.active_wal();
+                    let wal = if WAL { self.active_wal() } else { None };
                     let _stripe = wal.map(|w| w.engine.lock_stripe(hash));
-                    if wal.is_some() && self.skip_read_cache(slot.reload().entry.address()) != entry
+                    if WAL
+                        && wal.is_some()
+                        && self.skip_read_cache(slot.reload().entry.address()) != entry
                     {
                         return Attempt::Retry;
                     }
@@ -1080,7 +1089,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         && unsafe { ctx.rmw_atomic_ptr(record.value_ptr()) }
                     {
                         // SAFETY: `record` stays protected by the session's epoch.
-                        return unsafe { Self::finish_in_place_upsert(wal, mode.version, record) };
+                        return unsafe {
+                            Self::finish_in_place_write::<WAL>(wal, mode.version, record)
+                        };
                     }
                 }
                 break;
@@ -1106,7 +1117,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 };
             }
         }
-        self.rmw_append::<CREATE, ABORT, C>(
+        self.rmw_append::<WAL, CREATE, ABORT, C>(
             slot_id,
             ctx,
             slot,
@@ -1124,7 +1135,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn rmw_append<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+    fn rmw_append<const WAL: bool, const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -1184,7 +1195,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         guard.disarm();
         // SAFETY: `new_address` was just allocated and published under our epoch.
         if let PublishSlot::Published { wal_lsn } = unsafe {
-            self.publish_appended_upsert(slot, new_address, refreshed, version, || ctx.key_hash())
+            self.publish_appended_write::<WAL>(slot, new_address, refreshed, version, || {
+                ctx.key_hash()
+            })
         } {
             return wal_lsn.map_or(Attempt::Done(Status::Ok), Attempt::WalSync);
         }
@@ -1204,14 +1217,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         mode: OpMode,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        self.internal_delete_inner::<FORCE, C>(
-            slot_id,
-            ctx,
-            mode,
-            None,
-            #[cfg(feature = "stats")]
-            invalidations,
-        )
+        if mode.plain {
+            self.internal_delete_inner::<false, FORCE, C>(
+                slot_id,
+                ctx,
+                mode,
+                None,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } else {
+            self.internal_delete_general::<FORCE, C>(
+                slot_id,
+                ctx,
+                mode,
+                None,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        }
     }
 
     pub(super) fn internal_delete_pending<const FORCE: bool, C: DeleteContext<K>>(
@@ -1222,7 +1246,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: &mut bool,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        self.internal_delete_inner::<FORCE, C>(
+        self.internal_delete_general::<FORCE, C>(
             slot_id,
             ctx,
             mode,
@@ -1232,8 +1256,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         )
     }
 
-    #[inline]
-    fn internal_delete_inner<const FORCE: bool, C: DeleteContext<K>>(
+    #[inline(never)]
+    fn internal_delete_general<const FORCE: bool, C: DeleteContext<K>>(
         &self,
         slot_id: &SlotId,
         ctx: &C,
@@ -1241,7 +1265,26 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        if self.has_poisoned_wal() {
+        self.internal_delete_inner::<true, FORCE, C>(
+            slot_id,
+            ctx,
+            mode,
+            pending_marked,
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
+    }
+
+    #[inline]
+    fn internal_delete_inner<const WAL: bool, const FORCE: bool, C: DeleteContext<K>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &C,
+        mode: OpMode,
+        pending_marked: Option<&mut bool>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        if WAL && self.has_poisoned_wal() {
             return Outcome::Done(Status::IoError);
         }
         let hash = ctx.key_hash();
@@ -1255,7 +1298,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             let head = self.hlog.head.load();
             let read_only = self.hlog.read_only.load();
-            let entry = self.skip_and_invalidate(slot.entry.address(), ctx);
+            let entry = if WAL {
+                self.skip_and_invalidate(slot.entry.address(), ctx)
+            } else {
+                slot.entry.address()
+            };
             let (gate, _guard) = if mode.phase == Phase::Rest {
                 (Gate::Normal, LockGuard::none())
             } else {
@@ -1275,9 +1322,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 && address >= read_only
                 && let Some(record) = record
             {
-                let wal = self.active_wal();
+                let wal = if WAL { self.active_wal() } else { None };
                 let _stripe = wal.map(|w| w.engine.lock_stripe(hash));
-                if wal.is_some() && self.skip_read_cache(slot.reload().entry.address()) != entry {
+                if WAL
+                    && wal.is_some()
+                    && self.skip_read_cache(slot.reload().entry.address()) != entry
+                {
                     continue;
                 }
                 let info = record.info();
@@ -1290,7 +1340,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     {
                         let _ = slot.try_clear();
                     }
-                    if let Some(wal) = wal {
+                    if WAL && let Some(wal) = wal {
                         // SAFETY: `record` stays protected by the session's epoch.
                         let lsn =
                             unsafe { wal.enqueue_delete(mode.version, FORCE, record.key_ptr()) };
@@ -1322,7 +1372,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_tombstone(info, ctx, value_size) };
             guard.disarm();
-            if let Some(wal) = self.active_wal() {
+            if WAL && let Some(wal) = self.active_wal() {
                 if let Some(lsn) = self.publish_appended_wal_record(
                     wal,
                     slot,

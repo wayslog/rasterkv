@@ -252,10 +252,23 @@ impl WriterIo {
         })
     }
 
-    fn write_and_sync_batch(&mut self, bytes: &[u8], first_lsn: u64) -> io::Result<()> {
+    fn write_and_sync_batch(
+        &mut self,
+        bytes: &[u8],
+        first_lsn: u64,
+        poisoned: &AtomicBool,
+    ) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
+        let res = self.write_and_sync_batch_inner(bytes, first_lsn);
+        if res.is_err() {
+            poisoned.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    fn write_and_sync_batch_inner(&mut self, bytes: &[u8], first_lsn: u64) -> io::Result<()> {
         let rotate = match &self.active {
             None => true,
             Some(seg) => {
@@ -269,13 +282,11 @@ impl WriterIo {
             }
             let seq = self.next_segment_seq;
             let seg = self.create_segment(seq, bytes.len())?;
-            self.segment_first_lsns.insert(seq, first_lsn);
             self.active = Some(seg);
-        } else if let Some(seg) = &self.active {
-            self.segment_first_lsns.entry(seg.seq).or_insert(first_lsn);
         }
 
         let seg = self.active.as_mut().expect("active WAL segment");
+        let seg_seq = seg.seq;
         let start_offset = seg.write_offset;
         let end_offset = start_offset + bytes.len() as u64;
         let extended_file = end_offset > seg.allocated_len;
@@ -296,6 +307,10 @@ impl WriterIo {
             }
             return Err(err);
         }
+        // Record `first_lsn` only AFTER the batch is durably written and synced so
+        // an empty 32B rotated segment whose initial write failed can never advance
+        // `min_kept_segment` past the previous segment holding `cut_lsn`.
+        self.segment_first_lsns.entry(seg_seq).or_insert(first_lsn);
         seg.write_offset = end_offset;
         if extended_file {
             seg.allocated_len = end_offset;
@@ -303,7 +318,16 @@ impl WriterIo {
         Ok(())
     }
 
-    fn commit_checkpoint(&mut self, ckpt: WalCheckpointRef) -> io::Result<()> {
+    fn commit_checkpoint(
+        &mut self,
+        ckpt: WalCheckpointRef,
+        poisoned: &AtomicBool,
+    ) -> io::Result<()> {
+        if poisoned.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "WAL engine is poisoned by a prior I/O failure",
+            ));
+        }
         let active_seq = self.active.as_ref().map(|s| s.seq);
         // Keep every segment that might contain records with `lsn > ckpt.cut_lsn`.
         // Because `segment_first_lsns` is monotonically ordered by `seq`, any segment
@@ -807,7 +831,7 @@ impl WalEngine {
                     .io
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .write_and_sync_batch(&flush_buf, first_lsn);
+                    .write_and_sync_batch(&flush_buf, first_lsn, &self.poisoned);
                 flush_buf.clear();
                 flush_buf.shrink_to(4 * 1024 * 1024);
 
@@ -847,7 +871,7 @@ impl WalEngine {
             .io
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .commit_checkpoint(ckpt);
+            .commit_checkpoint(ckpt, &self.poisoned);
         if let Err(ref err) = res {
             let mut state = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
             latch_fatal(&mut state, &self.poisoned, &self.cv, err.kind());
@@ -1409,7 +1433,7 @@ mod tests {
                     .io
                     .lock()
                     .unwrap()
-                    .write_and_sync_batch(&[], 0)
+                    .write_and_sync_batch(&[], 0, &opened.engine.poisoned)
                     .is_ok()
             );
 
@@ -1836,6 +1860,66 @@ mod tests {
             );
             assert!(opened.engine.is_poisoned());
             assert!(opened.engine.check_healthy().is_err());
+        }
+
+        // 8) Failed rotated-segment write latches `poisoned` under `self.io` without recording
+        //    an empty segment in `segment_first_lsns` or allowing `commit_checkpoint` to prune
+        //    the `cut_lsn` anchor segment.
+        {
+            let race_dir = dir.join("rotate-poison-race");
+            let opened = WalEngine::open(
+                race_dir.clone(),
+                &WalConfig {
+                    dir: Some(race_dir.clone()),
+                    segment_bytes: 64 * 1024,
+                    pre_allocate: false,
+                },
+            )
+            .unwrap();
+            let lsn1 = opened.engine.enqueue_record(
+                1,
+                WalOpKind::Upsert,
+                &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&[0xAB; 40_000]),
+            );
+            opened.engine.wait_durable(lsn1).unwrap();
+            // Simulate a failed rotated write directly on `WriterIo` (e.g. obstructed segment 1)
+            // and verify `WriterIo::commit_checkpoint` under `self.io` immediately rejects and
+            // preserves segment 0 on disk.
+            fs::create_dir_all(race_dir.join(segment_file_name(1))).unwrap();
+            let mut big_frame = Vec::new();
+            append_record_frame(
+                &mut big_frame,
+                lsn1 + 1,
+                1,
+                WalOpKind::Upsert,
+                &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
+                &mut |b| b.extend_from_slice(&[0xCD; 40_000]),
+            );
+            {
+                let mut io_guard = opened.engine.io.lock().unwrap();
+                assert!(
+                    io_guard
+                        .write_and_sync_batch(&big_frame, lsn1 + 1, &opened.engine.poisoned)
+                        .is_err()
+                );
+                assert!(opened.engine.is_poisoned());
+                let g = Guid::new();
+                assert!(
+                    io_guard
+                        .commit_checkpoint(
+                            WalCheckpointRef {
+                                index_token: g,
+                                log_token: g,
+                                committed_version: 1,
+                                cut_lsn: lsn1,
+                            },
+                            &opened.engine.poisoned,
+                        )
+                        .is_err()
+                );
+            }
+            assert!(race_dir.join(segment_file_name(0)).is_file());
         }
 
         fs::remove_dir_all(dir).unwrap();

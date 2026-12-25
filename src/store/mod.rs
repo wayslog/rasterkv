@@ -128,10 +128,10 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// (`Address::ZERO` if never called, keeping F2/ColdStore sub-stores under
     /// tier-owned truncation).
     pub(in crate::store) pending_truncate_begin: AtomicAddress,
-    /// `(index_token, version, log_begin_address)` of the latest completed index
-    /// checkpoint, used to advance `checkpoint_floor` and WAL manifest when a
-    /// paired `checkpoint_hybrid_log` commits.
-    pub(in crate::store) last_index_checkpoint: std::sync::Mutex<Option<(Guid, u32, Address)>>,
+    /// Metadata of the latest completed index checkpoint, used to advance
+    /// `checkpoint_floor` and WAL manifest when a paired `checkpoint_hybrid_log` commits.
+    pub(in crate::store) last_index_checkpoint:
+        std::sync::Mutex<Option<checkpoint_dirs::IndexCheckpointInfo>>,
     /// Optional Group-Commit Write-Ahead Log attached at `open_with_wal` time.
     pub(in crate::store) wal: std::sync::OnceLock<Arc<wal_hook::StoreWal<K, V>>>,
     /// Fast-path flag indicating whether `refresh_callback` is installed.

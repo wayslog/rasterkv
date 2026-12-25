@@ -189,7 +189,14 @@ impl CheckpointDirs {
                 meta.version,
             );
             if latest_index.is_none_or(|(best, _)| rank > best) {
-                latest_index = Some((rank, (tok, meta.version, meta.log_begin_address)));
+                latest_index = Some((
+                    rank,
+                    IndexCheckpointInfo {
+                        token: tok,
+                        version: meta.version,
+                        log_begin_address: meta.log_begin_address,
+                    },
+                ));
             }
             index_metas.push((tok, meta));
         }
@@ -274,7 +281,13 @@ impl CheckpointDirs {
 }
 
 pub(crate) type CheckpointRank = (Address, Address, u32);
-pub(crate) type IndexCheckpointInfo = (Guid, u32, Address);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexCheckpointInfo {
+    pub(crate) token: Guid,
+    pub(crate) version: u32,
+    pub(crate) log_begin_address: Address,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CommittedCheckpointPair {

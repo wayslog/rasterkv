@@ -4,10 +4,10 @@
 //! Pending operations run only on the owning session thread.
 mod ops;
 
-pub(crate) use ops::PendingOp;
 pub(super) use ops::{
     PendingDelete, PendingExternal, PendingRead, PendingRmw, PendingRoutedHotRmw, PendingUpsert,
 };
+pub(crate) use ops::{PendingOp, PendingRun};
 
 #[cfg(feature = "stats")]
 use super::EntryStats;
@@ -730,23 +730,23 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         };
         #[cfg(feature = "stats")]
         let mut invalidations = 0u32;
+        let run = PendingRun {
+            slot,
+            mode,
+            disk_pin,
+            marked: &mut unwind.marked,
+        };
         let step = match resume_disk {
             Some(disk) => entry.op.resume(
                 self.store,
-                slot,
-                mode,
+                run,
                 disk,
-                disk_pin,
-                &mut unwind.marked,
                 #[cfg(feature = "stats")]
                 &mut invalidations,
             ),
             None => entry.op.retry(
                 self.store,
-                slot,
-                mode,
-                disk_pin,
-                &mut unwind.marked,
+                run,
                 #[cfg(feature = "stats")]
                 &mut invalidations,
             ),

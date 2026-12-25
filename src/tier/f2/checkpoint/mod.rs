@@ -156,10 +156,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         Self::open_without_bg_resolved(config, dirs)
     }
 
-    fn open_without_bg_resolved(
-        config: F2Config,
-        dirs: (Option<PathBuf>, Option<PathBuf>, PathBuf),
-    ) -> io::Result<Self> {
+    fn open_without_bg_resolved(config: F2Config, dirs: ResolvedF2Dirs) -> io::Result<Self> {
         let effective_max_sessions = if config.max_sessions == 0 {
             MAX_SLOTS
         } else {
@@ -170,7 +167,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         } else {
             config.max_completed_sessions
         };
-        let (catalog_root, hot_path, cold) = dirs;
+        let ResolvedF2Dirs {
+            catalog_root,
+            hot_dir: hot_path,
+            cold_dir: cold,
+        } = dirs;
         let hot_memory_only = hot_path.is_none();
         let (persistence, ready, hot) = match hot_path {
             Some(hot_dir) => {
@@ -262,7 +263,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             if config.root.as_os_str().is_empty() {
                 (None, true, true, None, None)
             } else {
-                let (catalog_root, hot_path, cold) = open_directories(&config, false)?;
+                let ResolvedF2Dirs {
+                    catalog_root,
+                    hot_dir: hot_path,
+                    cold_dir: cold,
+                } = open_directories(&config, false)?;
                 match hot_path {
                     Some(hot_dir) => {
                         let persistence = Persistence::new(catalog_root, effective_max_completed);
@@ -720,7 +725,8 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         wal_config: crate::wal::WalConfig,
     ) -> io::Result<(Self, crate::wal::WalRecoverySummary)> {
         use crate::store::wal_hook::{
-            decode_wal_replay_delete, decode_wal_replay_upsert, map_status, status_to_io_error,
+            check_wal_replay_delete, check_wal_replay_upsert, decode_wal_replay_delete,
+            decode_wal_replay_upsert, map_status, status_to_io_error,
         };
         use crate::wal::{WalEngine, WalOpKind, WalRecoverySummary};
 
@@ -756,12 +762,22 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
                         "F2Kv checkpoint recovery failed",
                     )?;
                     let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
-                    // Preserve `manifest_checkpoint.cut_lsn` even when a newer joint
-                    // checkpoint (e.g. crash right after `f2-checkpoints` publish or a
-                    // C++ FASTER post-`Recover` version-0 checkpoint) superseded the
-                    // manifest token: every record `<= m.cut_lsn` was already captured
-                    // in the ancestor checkpoint.
-                    let cut_lsn = wal_state.manifest_checkpoint.map_or(0, |m| m.cut_lsn);
+                    // Preserve `manifest_checkpoint.cut_lsn` when a newer Rust joint
+                    // checkpoint superseded `manifest_checkpoint` (`hot_ver > m.committed_version`),
+                    // or skip up to `wal_state.engine.durable_lsn()` when an external C++
+                    // FASTER `Recover` reset CPR `version` backwards (`hot_ver <= m.committed_version`)
+                    // and published a newer joint checkpoint `tok != m.log_token`, so stale
+                    // pre-C++ `Phase::Prepare` frames (`lsn > m.cut_lsn`) never overwrite C++.
+                    let cut_lsn = match wal_state.manifest_checkpoint {
+                        Some(m)
+                            if tok != m.log_token
+                                && (hot_ver.wrapping_sub(m.committed_version) as i32) <= 0 =>
+                        {
+                            wal_state.engine.durable_lsn()
+                        }
+                        Some(m) => m.cut_lsn,
+                        None => 0,
+                    };
                     (Some(tok), Some(hot_ver), cut_lsn)
                 }
                 Err(Status::NotFound) => (None, None, 0),
@@ -805,19 +821,17 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
                 match rec.kind {
                     WalOpKind::Upsert => {
                         let mut ctx = decode_wal_replay_upsert::<K, V>(rec.key, rec.value)?;
-                        let status = s.upsert(&mut ctx, rec.lsn);
-                        if status != Status::Ok {
-                            return Err(status_to_io_error(status, "F2 WAL upsert replay failed"));
-                        }
-                        Ok(())
+                        check_wal_replay_upsert(
+                            s.upsert(&mut ctx, rec.lsn),
+                            "F2 WAL upsert replay failed",
+                        )
                     }
                     WalOpKind::Delete { .. } => {
                         let ctx = decode_wal_replay_delete::<K>(rec.key)?;
-                        let status = s.delete(&ctx, rec.lsn);
-                        if !matches!(status, Status::Ok | Status::NotFound) {
-                            return Err(status_to_io_error(status, "F2 WAL delete replay failed"));
-                        }
-                        Ok(())
+                        check_wal_replay_delete(
+                            s.delete(&ctx, rec.lsn),
+                            "F2 WAL delete replay failed",
+                        )
                     }
                 }
             })?;
@@ -1556,10 +1570,13 @@ impl Drop for CheckpointRollback<'_> {
     }
 }
 
-fn open_directories(
-    config: &F2Config,
-    durable: bool,
-) -> io::Result<(Option<PathBuf>, Option<PathBuf>, PathBuf)> {
+struct ResolvedF2Dirs {
+    catalog_root: Option<PathBuf>,
+    hot_dir: Option<PathBuf>,
+    cold_dir: PathBuf,
+}
+
+fn open_directories(config: &F2Config, durable: bool) -> io::Result<ResolvedF2Dirs> {
     let directory = |path: &Path| -> io::Result<PathBuf> {
         if durable {
             crate::wal::create_dir_all_durable(path)?;
@@ -1607,7 +1624,11 @@ fn open_directories(
                 "F2 hot and cold storage directories must not overlap",
             ));
         }
-        return Ok((None, hot, cold));
+        return Ok(ResolvedF2Dirs {
+            catalog_root: None,
+            hot_dir: hot,
+            cold_dir: cold,
+        });
     }
 
     validate_relative(&config.cold_dir)?;
@@ -1641,7 +1662,11 @@ fn open_directories(
             "F2 storage directories must be separate children of the root",
         ));
     }
-    Ok((Some(root), hot, cold))
+    Ok(ResolvedF2Dirs {
+        catalog_root: Some(root),
+        hot_dir: hot,
+        cold_dir: cold,
+    })
 }
 
 fn hot_checkpoint_tokens(hot_dir: &Path) -> io::Result<Vec<Guid>> {

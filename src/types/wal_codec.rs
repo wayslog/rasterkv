@@ -7,7 +7,6 @@
 //! implement [`WalCodec`] automatically.
 
 use crate::types::kv::{DeleteContext, Key, KeyContext, UpsertContext, Value, ValueSlot};
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -94,10 +93,10 @@ fn validate_fixed_key<K: Key + WalCodec>(bytes: &[u8]) -> Option<(K, u32, u64)> 
 }
 
 #[inline]
-fn validate_fixed_val<V: Value + WalCodec>(bytes: &[u8]) -> Option<u32> {
+fn validate_fixed_val<V: Value + WalCodec>(bytes: &[u8]) -> Option<(Arc<V>, u32)> {
     let expected = u32::try_from(size_of::<V>()).ok()?;
     let v = V::decode_wal(bytes)?;
-    (v.size() == expected).then_some(expected)
+    (v.size() == expected).then(|| (Arc::new(v), expected))
 }
 
 #[inline]
@@ -113,64 +112,71 @@ fn resolve_wal_key<K: Key + WalCodec>(bytes: &[u8]) -> Option<(K, u32, u64)> {
 }
 
 #[inline]
-fn resolve_wal_val_size<V: Value + WalCodec>(bytes: &[u8]) -> Option<u32> {
+fn resolve_wal_val<V: Value + WalCodec>(bytes: &[u8]) -> Option<(Option<Arc<V>>, u32)> {
     if let Some(ops) = V::__internal_vtable().and_then(|vt| vt.val_ops) {
-        (ops.inline_size)(bytes)
+        Some((None, (ops.inline_size)(bytes)?))
     } else {
-        validate_fixed_val::<V>(bytes)
+        let (v, size) = validate_fixed_val::<V>(bytes)?;
+        Some((Some(v), size))
     }
 }
 
 /// # Safety
 /// `stored` must be aligned for `K` and point to a complete, initialized `K`.
 #[inline]
-unsafe fn wal_key_equals_ptr<K: Key + WalCodec>(bytes: &[u8], stored: *const K) -> bool {
+unsafe fn wal_key_equals_ptr<K: Key + WalCodec>(
+    bytes: &[u8],
+    decoded_key: &K,
+    stored: *const K,
+) -> bool {
     if let Some(ops) = K::__internal_vtable().and_then(|vt| vt.key_ops) {
         // SAFETY: caller guarantees `stored` is a complete, aligned `K`.
         unsafe { (ops.key_equals_ptr)(bytes, stored) }
     } else {
-        let Some((k, _, _)) = validate_fixed_key::<K>(bytes) else {
-            return false;
-        };
-        // SAFETY: caller guarantees `stored` is a complete, aligned `K`.
-        unsafe { K::eq_ptr(&raw const k, stored) }
+        // SAFETY: `decoded_key` and `stored` are complete, aligned `K` instances.
+        unsafe { K::eq_ptr(&raw const *decoded_key, stored) }
     }
 }
 
 /// # Safety
 /// `dst` must be aligned for `K` and writable for the validated key inline size.
 #[inline]
-unsafe fn write_wal_key<K: Key + WalCodec>(bytes: &[u8], expected_size: u32, dst: *mut K) {
+unsafe fn write_wal_key<K: Key + WalCodec>(
+    bytes: &[u8],
+    decoded_key: &K,
+    expected_size: u32,
+    dst: *mut K,
+) {
     if let Some(ops) = K::__internal_vtable().and_then(|vt| vt.key_ops) {
         // SAFETY: caller guarantees `dst` is aligned and writable for `expected_size` bytes.
         unsafe { (ops.write_key)(bytes, dst) };
     } else {
-        let (k, size, _) =
-            validate_fixed_key::<K>(bytes).expect("validated fixed-size WAL key bytes");
-        assert_eq!(size, expected_size, "WAL key inline size changed on decode");
-        // SAFETY: `size == size_of::<K>()` and caller provides an aligned `K` allocation.
-        unsafe { dst.write(k) };
+        debug_assert_eq!(expected_size as usize, size_of::<K>());
+        // SAFETY: `K: Key` is bitwise relocatable without `Drop`; `decoded_key` was
+        // decoded and size-validated once in `new()`, avoiding re-invoking safe `decode_wal`.
+        unsafe { dst.write(std::ptr::read(&raw const *decoded_key)) };
     }
 }
 
 #[inline]
-fn write_wal_value<V: Value + WalCodec>(bytes: &[u8], slot: ValueSlot<'_, V>) {
+fn write_wal_value<V: Value + WalCodec>(
+    bytes: &[u8],
+    decoded_val: Option<&V>,
+    slot: ValueSlot<'_, V>,
+) {
     if let Some(ops) = V::__internal_vtable().and_then(|vt| vt.val_ops) {
         (ops.write_value)(bytes, slot);
     } else {
-        let expected = u32::try_from(size_of::<V>()).expect("validated fixed-size WAL value");
-        let v = V::decode_wal(bytes).expect("validated fixed-size WAL value bytes");
+        let v = decoded_val.expect("fixed-size WAL replay value decoded upfront");
         assert_eq!(
-            v.size(),
-            expected,
-            "WAL value size differs from size_of::<V>()"
-        );
-        assert_eq!(
-            slot.len(),
-            expected,
+            slot.len() as usize,
+            size_of::<V>(),
             "ValueSlot length mismatch on WAL replay"
         );
-        slot.write(v);
+        // SAFETY: `V: Value` is bitwise relocatable without `Drop`; `v` was decoded
+        // and size-validated once in `WalReplayUpsert::new`.
+        let copied = unsafe { std::ptr::read(&raw const *v) };
+        slot.write(copied);
     }
 }
 
@@ -260,10 +266,10 @@ pub(crate) struct WalReplayUpsert<K, V> {
     key_bytes: Arc<[u8]>,
     val_bytes: Arc<[u8]>,
     header_key: Arc<K>,
+    decoded_val: Option<Arc<V>>,
     key_size: u32,
     val_size: u32,
     hash: u64,
-    _marker: PhantomData<fn() -> V>,
 }
 
 impl<K, V> Clone for WalReplayUpsert<K, V> {
@@ -272,10 +278,10 @@ impl<K, V> Clone for WalReplayUpsert<K, V> {
             key_bytes: Arc::clone(&self.key_bytes),
             val_bytes: Arc::clone(&self.val_bytes),
             header_key: Arc::clone(&self.header_key),
+            decoded_val: self.decoded_val.as_ref().map(Arc::clone),
             key_size: self.key_size,
             val_size: self.val_size,
             hash: self.hash,
-            _marker: PhantomData,
         }
     }
 }
@@ -283,22 +289,23 @@ impl<K, V> Clone for WalReplayUpsert<K, V> {
 impl<K: Key + WalCodec, V: Value + WalCodec> WalReplayUpsert<K, V> {
     pub(crate) fn new(key_bytes: &[u8], val_bytes: &[u8]) -> Option<Self> {
         let (header_key, key_size, hash) = resolve_wal_key::<K>(key_bytes)?;
-        let val_size = resolve_wal_val_size::<V>(val_bytes)?;
+        let (decoded_val, val_size) = resolve_wal_val::<V>(val_bytes)?;
         Some(Self {
             key_bytes: Arc::from(key_bytes),
             val_bytes: Arc::from(val_bytes),
             header_key: Arc::new(header_key),
+            decoded_val,
             key_size,
             val_size,
             hash,
-            _marker: PhantomData,
         })
     }
 }
 
-// SAFETY: `key_bytes` is validated upfront (including `Key::size == size_of::<K>()`
-// on fixed-size types or crate-sealed inline sizing on `SpanByteKey`) and
-// immutable across clones; `write_key` initializes all `self.key_size` bytes.
+// SAFETY: `key_bytes` and `header_key` are decoded and validated once in `new()`
+// (including `Key::size == size_of::<K>()` on fixed-size types or crate-sealed
+// inline sizing on `SpanByteKey`) and immutable across clones; `write_key` and
+// `key_equals_ptr` reuse the cached `header_key` without re-running `decode_wal`.
 unsafe impl<K: Key + WalCodec, V: Value + WalCodec> KeyContext<K> for WalReplayUpsert<K, V> {
     #[inline]
     fn key(&self) -> &K {
@@ -318,19 +325,19 @@ unsafe impl<K: Key + WalCodec, V: Value + WalCodec> KeyContext<K> for WalReplayU
     #[inline]
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: caller supplies an aligned, writable `self.key_size` allocation.
-        unsafe { write_wal_key::<K>(&self.key_bytes, self.key_size, dst) };
+        unsafe { write_wal_key::<K>(&self.key_bytes, &self.header_key, self.key_size, dst) };
     }
 
     #[inline]
     unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
         // SAFETY: caller supplies a complete, aligned, initialized `K`.
-        unsafe { wal_key_equals_ptr::<K>(&self.key_bytes, stored) }
+        unsafe { wal_key_equals_ptr::<K>(&self.key_bytes, &self.header_key, stored) }
     }
 }
 
-// SAFETY: `val_bytes` is validated upfront to match `self.val_size`; `put`
-// initializes all `val_size` bytes via `write_wal_value`, and `put_atomic`
-// returns `false` so replay always performs clean RCU record appends.
+// SAFETY: `decoded_val` / `val_bytes` is decoded and validated once in `new()` to
+// match `self.val_size`; `put` initializes all `val_size` bytes without re-running
+// safe `V::decode_wal`, and `put_atomic` returns `false` for clean RCU appends.
 unsafe impl<K: Key + WalCodec, V: Value + WalCodec> UpsertContext<K, V> for WalReplayUpsert<K, V> {
     #[inline]
     fn value_size(&self) -> u32 {
@@ -339,7 +346,7 @@ unsafe impl<K: Key + WalCodec, V: Value + WalCodec> UpsertContext<K, V> for WalR
 
     #[inline]
     fn put(&mut self, slot: ValueSlot<'_, V>) {
-        write_wal_value::<V>(&self.val_bytes, slot);
+        write_wal_value::<V>(&self.val_bytes, self.decoded_val.as_deref(), slot);
     }
 
     #[inline]
@@ -401,13 +408,13 @@ unsafe impl<K: Key + WalCodec> KeyContext<K> for WalReplayDelete<K> {
     #[inline]
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: caller supplies an aligned, writable `self.key_size` allocation.
-        unsafe { write_wal_key::<K>(&self.key_bytes, self.key_size, dst) };
+        unsafe { write_wal_key::<K>(&self.key_bytes, &self.header_key, self.key_size, dst) };
     }
 
     #[inline]
     unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
         // SAFETY: caller supplies a complete, aligned, initialized `K`.
-        unsafe { wal_key_equals_ptr::<K>(&self.key_bytes, stored) }
+        unsafe { wal_key_equals_ptr::<K>(&self.key_bytes, &self.header_key, stored) }
     }
 }
 
@@ -476,11 +483,11 @@ mod tests {
         assert!(SpanByte::decode_wal(b"x").is_none());
         assert!(AtomicSpanByte::decode_wal(&0u32.to_le_bytes()).is_some());
         assert!(AtomicSpanByte::decode_wal(b"short").is_none());
-        assert_eq!(resolve_wal_val_size::<AtomicSpanByte>(&[1, 2, 3]), None);
+        assert!(resolve_wal_val::<AtomicSpanByte>(&[1, 2, 3]).is_none());
         // Payload length (5) > declared capacity (2) must be rejected.
         let mut bad_atomic = 2u32.to_le_bytes().to_vec();
         bad_atomic.extend_from_slice(b"12345");
-        assert_eq!(resolve_wal_val_size::<AtomicSpanByte>(&bad_atomic), None);
+        assert!(resolve_wal_val::<AtomicSpanByte>(&bad_atomic).is_none());
 
         let mut empty_out = Vec::new();
         SpanByteKey::EMPTY.encode_wal(&mut empty_out);
@@ -551,8 +558,13 @@ mod tests {
         unsafe {
             encode_wal_record_ptr(&raw const k, &mut kb);
             encode_wal_record_ptr(&raw const v, &mut vb);
-            assert!(wal_key_equals_ptr::<FixedPair>(&kb, &raw const k));
-            assert!(!wal_key_equals_ptr::<FixedPair>(b"bad", &raw const k));
+            assert!(wal_key_equals_ptr::<FixedPair>(&kb, &k, &raw const k));
+            let other_k = FixedPair(99, 99);
+            assert!(!wal_key_equals_ptr::<FixedPair>(
+                &kb,
+                &other_k,
+                &raw const k
+            ));
         }
 
         assert!(WalReplayUpsert::<FixedPair, FixedPair>::new(b"bad", &vb).is_none());
@@ -688,5 +700,61 @@ mod tests {
             assert_eq!(slot.len(), 32);
             AtomicSpanByte::initialize_empty(slot);
         }
+
+        // Non-deterministic / stateful safe `WalCodec` must only be decoded ONCE in `new()`,
+        // never re-invoked inside `key_equals_ptr`, `write_key`, or `put`.
+        static ONE_SHOT_DECODES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct OneShotCodec(u64);
+        // SAFETY: plain `u64` wrapper.
+        unsafe impl Key for OneShotCodec {
+            fn hash(&self) -> u64 {
+                crate::faster_hash_u64(self.0)
+            }
+        }
+        // SAFETY: plain `u64` wrapper.
+        unsafe impl Value for OneShotCodec {
+            fn initialize_empty(slot: ValueSlot<'_, Self>) {
+                slot.write(Self(0));
+            }
+        }
+        impl WalCodec for OneShotCodec {
+            fn encode_wal(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.0.to_le_bytes());
+            }
+            fn decode_wal(bytes: &[u8]) -> Option<Self> {
+                let n = ONE_SHOT_DECODES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n >= 2 {
+                    return None;
+                }
+                let raw: [u8; 8] = bytes.try_into().ok()?;
+                Some(Self(u64::from_le_bytes(raw)))
+            }
+        }
+        ONE_SHOT_DECODES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let k_raw = 111u64.to_le_bytes();
+        let v_raw = 222u64.to_le_bytes();
+        let mut one_up =
+            WalReplayUpsert::<OneShotCodec, OneShotCodec>::new(&k_raw, &v_raw).unwrap();
+        assert_eq!(
+            ONE_SHOT_DECODES.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        let mut k_out = OneShotCodec(0);
+        let mut v_out = OneShotCodec(0);
+        // SAFETY: `k_out` and `v_out` are aligned writable 8B `OneShotCodec` slots.
+        unsafe {
+            one_up.write_key(&raw mut k_out);
+            assert!(one_up.key_equals_ptr(&raw const k_out));
+            one_up.put(ValueSlot::new(&raw mut v_out, 8));
+        }
+        assert_eq!(k_out, OneShotCodec(111));
+        assert_eq!(v_out, OneShotCodec(222));
+        assert_eq!(
+            ONE_SHOT_DECODES.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
 }
