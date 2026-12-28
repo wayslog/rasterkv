@@ -424,7 +424,8 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
         let dirs = store.inner.dirs.as_ref();
         let disk_pair = dirs.and_then(|d| d.latest_committed_pair());
         let durable_at_open = wal_state.engine.durable_lsn();
-        let selected_ckpt = match (wal_state.manifest_checkpoint, disk_pair) {
+        let (selected_ckpt, adopt_manifest_ckpt) = match (wal_state.manifest_checkpoint, disk_pair)
+        {
             (Some(m), Some(dp))
                 if is_disk_pair_newer_than_manifest(
                     dirs.and_then(|d| d.read_committed_pair(m.index_token, m.log_token)),
@@ -438,26 +439,46 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
                 // pre-existing frames currently in `wal/` predate `dp` (including
                 // `Phase::Prepare` frames with `lsn > m.cut_lsn` and `op_version >= 1`).
                 // Skip up to `durable_at_open` so stale pre-C++ WAL frames cannot
-                // overwrite C++'s newer checkpoint.
+                // overwrite C++'s newer checkpoint, and persist this fixed cut below
+                // before accepting any new writes.
                 let cut_lsn = if (dp.version.wrapping_sub(m.committed_version) as i32) <= 0 {
                     durable_at_open
                 } else {
                     m.cut_lsn
                 };
-                Some((dp.index_token, dp.log_token, dp.version, cut_lsn))
+                let adopted = WalCheckpointRef {
+                    index_token: dp.index_token,
+                    log_token: dp.log_token,
+                    committed_version: dp.version,
+                    cut_lsn,
+                };
+                (Some(adopted), Some(adopted))
             }
-            (Some(m), _) => Some((m.index_token, m.log_token, m.committed_version, m.cut_lsn)),
-            (None, Some(dp)) => Some((dp.index_token, dp.log_token, dp.version, 0)),
-            (None, None) => None,
+            (Some(m), _) => (Some(m), None),
+            (None, Some(dp)) => {
+                let adopted = WalCheckpointRef {
+                    index_token: dp.index_token,
+                    log_token: dp.log_token,
+                    committed_version: dp.version,
+                    cut_lsn: 0,
+                };
+                (Some(adopted), Some(adopted))
+            }
+            (None, None) => (None, None),
         };
 
         let (checkpoint_index_token, checkpoint_log_token, committed_version, skip_lsn) =
-            if let Some((idx_tok, log_tok, ver, cut_lsn)) = selected_ckpt {
+            if let Some(ckpt) = selected_ckpt {
                 map_status(
-                    store.recover(idx_tok, log_tok),
+                    store.recover(ckpt.index_token, ckpt.log_token),
                     "FasterKv checkpoint recovery failed",
                 )?;
-                (Some(idx_tok), Some(log_tok), Some(ver), cut_lsn)
+                (
+                    Some(ckpt.index_token),
+                    Some(ckpt.log_token),
+                    Some(ckpt.committed_version),
+                    ckpt.cut_lsn,
+                )
             } else {
                 (None, None, None, 0)
             };
@@ -489,6 +510,10 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
             outcome
         };
         store.advance_rest_version_at_least(replay_outcome.min_next_version);
+
+        if let Some(adopted) = adopt_manifest_ckpt {
+            wal_state.engine.commit_checkpoint(adopted)?;
+        }
 
         let engine = Arc::new(wal_state.engine);
         let durable_lsn = engine.durable_lsn();

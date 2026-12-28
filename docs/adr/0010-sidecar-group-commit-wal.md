@@ -36,7 +36,7 @@
 
 ### 2.4 CPR 版本精确过滤、跨崩溃单调水位与单层 / F2 检查点协同裁剪
 
-- 每条 WAL 帧记录写入操作生效时的 32 位 CPR `op_version`。当检查点从版本 `v` 推进到 `v + 1` 时，所有属于 `<= v` 的记录（`(op_version.wrapping_sub(committed_version) as i32) <= 0`）均已精确包含在检查点快照中，仅 `> v` 的记录在恢复检查点后按 LSN 幂等重放；恢复结束开放写入前，将实例起始 CPR `version` 推进至不低于保留 WAL 帧所需单调水位，防止未提交检查点中止或 C++ `Recover` 版本归零后发生跨崩溃 `op_version` 倒退。单层恢复按 `(final_address, log_begin_address)` 优先识别更新的磁盘检查点（兼容 C++ `Recover` 归零版本后的新检查点）。
+- 每条 WAL 帧记录写入操作生效时的 32 位 CPR `op_version`。当检查点从版本 `v` 推进到 `v + 1` 时，所有属于 `<= v` 的记录（`(op_version.wrapping_sub(committed_version) as i32) <= 0`）均已精确包含在检查点快照中，仅 `> v` 的记录在恢复检查点后按 LSN 幂等重放；恢复结束开放写入前，将实例起始 CPR `version` 推进至不低于保留 WAL 帧所需单调水位，防止未提交检查点中止或 C++ `Recover` 版本归零后发生跨崩溃 `op_version` 倒退。单层恢复按 `(final_address, log_begin_address)` 优先识别更新的磁盘检查点（兼容 C++ `Recover` 归零版本后的新检查点）；一旦 `open_with_wal` 在单层 `FasterKv` 或双层 `F2Kv` 上接纳了优于 `wal/manifest` 的磁盘/外部检查点（包括 C++ `Recover` 版本归零后的新检查点），会在重放与水位推进完成后、开放后续写入前，立即将该检查点绑定及其固定 `cut_lsn` 持久化写回 `wal/manifest`，防止后续无检查点重启重复跳写。若 `F2Kv::open_with_wal` 检测到 `wal/manifest` 已引用检查点但磁盘缺失对应检查点或误以纯内存热层模式打开，则直接 fail-closed 返回错误。
 - 单层 `FasterKv` 在完整检查点（或同版本配对的 `checkpoint_index` + `checkpoint_hybrid_log`）完成 `PersistenceCallback` 后自动推进 `wal/manifest` 并裁剪旧段；双层 `F2Kv` 禁用热层单边裁剪，严格推迟至阶段二冷层检查点与 `f2-checkpoints` 发布成功后才推进 `wal/manifest` 并删除旧 WAL 段。
 
 ## 3. 后果

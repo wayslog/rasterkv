@@ -400,11 +400,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        if WAL && self.has_poisoned_wal() {
-            return Outcome::Done(Status::IoError);
-        }
         let hash = ctx.key_hash();
         loop {
+            if WAL && self.has_poisoned_wal() {
+                return Outcome::Done(Status::IoError);
+            }
             match self.upsert_attempt::<REST, RC, WAL, C>(
                 slot_id,
                 ctx,
@@ -737,11 +737,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        if WAL && self.has_poisoned_wal() {
-            return Outcome::Done(Status::IoError);
-        }
         let hash = ctx.key_hash();
         loop {
+            if WAL && self.has_poisoned_wal() {
+                return Outcome::Done(Status::IoError);
+            }
             match self.rmw_attempt::<REST, RC, WAL, CREATE, ABORT, C>(
                 slot_id,
                 ctx,
@@ -1284,11 +1284,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: Option<&mut bool>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        if WAL && self.has_poisoned_wal() {
-            return Outcome::Done(Status::IoError);
-        }
         let hash = ctx.key_hash();
         loop {
+            if WAL && self.has_poisoned_wal() {
+                return Outcome::Done(Status::IoError);
+            }
             let Some(slot) = (if FORCE {
                 Some(self.index.find_or_create(hash))
             } else {

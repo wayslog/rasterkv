@@ -328,6 +328,14 @@ impl WriterIo {
                 "WAL engine is poisoned by a prior I/O failure",
             ));
         }
+        let res = self.commit_checkpoint_inner(ckpt);
+        if res.is_err() {
+            poisoned.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    fn commit_checkpoint_inner(&mut self, ckpt: WalCheckpointRef) -> io::Result<()> {
         let active_seq = self.active.as_ref().map(|s| s.seq);
         // Keep every segment that might contain records with `lsn > ckpt.cut_lsn`.
         // Because `segment_first_lsns` is monotonically ordered by `seq`, any segment

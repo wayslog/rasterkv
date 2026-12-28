@@ -728,7 +728,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
             check_wal_replay_delete, check_wal_replay_upsert, decode_wal_replay_delete,
             decode_wal_replay_upsert, map_status, status_to_io_error,
         };
-        use crate::wal::{WalEngine, WalOpKind, WalRecoverySummary};
+        use crate::wal::{WalCheckpointRef, WalEngine, WalOpKind, WalRecoverySummary};
 
         config.validate()?;
         wal_config.validate()?;
@@ -750,45 +750,81 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         // power loss even when `WalConfig::dir` lives outside `F2Config::root`.
         let dirs = open_directories(&config, true)?;
         let mut wal_state = WalEngine::open(wal_dir, &wal_config)?;
+        let durable_at_open = wal_state.engine.durable_lsn();
         let mut store = Self::open_without_bg_resolved(config, dirs)?;
 
-        let (recovered_tok, committed_hot_ver, skip_lsn) = if store.inner.hot_memory_only {
-            (None, None, 0)
-        } else {
-            match store.latest_checkpoint() {
-                Ok(tok) => {
-                    map_status(
-                        store.core_mut().recover_inner(tok),
-                        "F2Kv checkpoint recovery failed",
-                    )?;
-                    let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
-                    // Preserve `manifest_checkpoint.cut_lsn` when a newer Rust joint
-                    // checkpoint superseded `manifest_checkpoint` (`hot_ver > m.committed_version`),
-                    // or skip up to `wal_state.engine.durable_lsn()` when an external C++
-                    // FASTER `Recover` reset CPR `version` backwards (`hot_ver <= m.committed_version`)
-                    // and published a newer joint checkpoint `tok != m.log_token`, so stale
-                    // pre-C++ `Phase::Prepare` frames (`lsn > m.cut_lsn`) never overwrite C++.
-                    let cut_lsn = match wal_state.manifest_checkpoint {
-                        Some(m)
-                            if tok != m.log_token
-                                && (hot_ver.wrapping_sub(m.committed_version) as i32) <= 0 =>
-                        {
-                            wal_state.engine.durable_lsn()
-                        }
-                        Some(m) => m.cut_lsn,
-                        None => 0,
-                    };
-                    (Some(tok), Some(hot_ver), cut_lsn)
-                }
-                Err(Status::NotFound) => (None, None, 0),
-                Err(status) => {
-                    return Err(status_to_io_error(
-                        status,
-                        "F2Kv latest checkpoint discovery failed",
+        let (recovered_tok, committed_hot_ver, skip_lsn, adopt_manifest_ckpt) =
+            if store.inner.hot_memory_only {
+                if wal_state.manifest_checkpoint.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "F2Kv memory-hot mode cannot open a WAL manifest referencing a checkpoint",
                     ));
                 }
-            }
-        };
+                (None, None, 0, None)
+            } else {
+                match store.latest_checkpoint() {
+                    Ok(tok) => {
+                        map_status(
+                            store.core_mut().recover_inner(tok),
+                            "F2Kv checkpoint recovery failed",
+                        )?;
+                        let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
+                        // Preserve `manifest_checkpoint.cut_lsn` when a newer Rust joint
+                        // checkpoint superseded `manifest_checkpoint` (`hot_ver > m.committed_version`),
+                        // or skip up to `durable_at_open` when an external C++ FASTER
+                        // `Recover` reset CPR `version` backwards (`hot_ver <= m.committed_version`)
+                        // and published a newer joint checkpoint `tok != m.log_token`, so stale
+                        // pre-C++ `Phase::Prepare` frames (`lsn > m.cut_lsn`) never overwrite C++.
+                        let (cut_lsn, adopt) = match wal_state.manifest_checkpoint {
+                            Some(m) if tok == m.log_token => (m.cut_lsn, None),
+                            Some(m) if (hot_ver.wrapping_sub(m.committed_version) as i32) <= 0 => {
+                                let ckpt = WalCheckpointRef {
+                                    index_token: tok,
+                                    log_token: tok,
+                                    committed_version: hot_ver,
+                                    cut_lsn: durable_at_open,
+                                };
+                                (durable_at_open, Some(ckpt))
+                            }
+                            Some(m) => {
+                                let ckpt = WalCheckpointRef {
+                                    index_token: tok,
+                                    log_token: tok,
+                                    committed_version: hot_ver,
+                                    cut_lsn: m.cut_lsn,
+                                };
+                                (m.cut_lsn, Some(ckpt))
+                            }
+                            None => {
+                                let ckpt = WalCheckpointRef {
+                                    index_token: tok,
+                                    log_token: tok,
+                                    committed_version: hot_ver,
+                                    cut_lsn: 0,
+                                };
+                                (0, Some(ckpt))
+                            }
+                        };
+                        (Some(tok), Some(hot_ver), cut_lsn, adopt)
+                    }
+                    Err(Status::NotFound) => {
+                        if wal_state.manifest_checkpoint.is_some() {
+                            return Err(status_to_io_error(
+                                Status::NotFound,
+                                "F2Kv manifest checkpoint is missing on disk",
+                            ));
+                        }
+                        (None, None, 0, None)
+                    }
+                    Err(status) => {
+                        return Err(status_to_io_error(
+                            status,
+                            "F2Kv latest checkpoint discovery failed",
+                        ));
+                    }
+                }
+            };
 
         let replay_outcome = {
             let hot_mem_only = store.inner.hot_memory_only;
@@ -844,6 +880,10 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
             .inner
             .hot
             .advance_rest_version_at_least(replay_outcome.min_next_version);
+
+        if let Some(adopted) = adopt_manifest_ckpt {
+            wal_state.engine.commit_checkpoint(adopted)?;
+        }
 
         let engine = Arc::new(wal_state.engine);
         let durable_lsn = engine.durable_lsn();

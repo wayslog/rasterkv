@@ -1642,6 +1642,60 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
         let mut rd_acct = BytesRead::<SpanByte>::new(b"acct");
         assert_eq!(s.read(&mut rd_acct, 2), Status::Ok);
         assert_eq!(rd_acct.bytes(), Some(b"fresh-after-reboot".as_slice()));
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"post-cpp-single", b"must-survive-crash"),
+                3
+            ),
+            Status::Ok
+        );
+    }
+    // Crash before taking a Rust checkpoint after adopting C++'s version-0 checkpoint:
+    // the persisted fixed `cut_lsn` in `wal/manifest` must keep post-adoption writes durable.
+    {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single(), WalConfig::default())
+                .unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(cpp_tok));
+        assert_eq!(summary.replayed_records, 1);
+        let mut s = store.start_session();
+        let mut rd_cpp = BytesRead::<SpanByte>::new(b"cpp-key");
+        assert_eq!(s.read(&mut rd_cpp, 1), Status::Ok);
+        assert_eq!(rd_cpp.bytes(), Some(b"from-cpp-v0".as_slice()));
+        let mut rd_acct = BytesRead::<SpanByte>::new(b"acct");
+        assert_eq!(s.read(&mut rd_acct, 2), Status::Ok);
+        assert_eq!(rd_acct.bytes(), Some(b"fresh-after-reboot".as_slice()));
+        let mut rd_post = BytesRead::<SpanByte>::new(b"post-cpp-single");
+        assert_eq!(s.read(&mut rd_post, 3), Status::Ok);
+        assert_eq!(rd_post.bytes(), Some(b"must-survive-crash".as_slice()));
+        assert_eq!(
+            s.upsert(
+                &mut BytesUpsert::<SpanByte>::new(b"post-cpp-single-2", b"second-crash"),
+                4
+            ),
+            Status::Ok
+        );
+    }
+    {
+        let (store, summary) =
+            FasterKv::<SpanByteKey, SpanByte>::open_with_wal(make_single(), WalConfig::default())
+                .unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(cpp_tok));
+        assert_eq!(summary.replayed_records, 2);
+        let mut s = store.start_session();
+        for (k, expected) in [
+            (b"cpp-key".as_slice(), b"from-cpp-v0".as_slice()),
+            (b"acct".as_slice(), b"fresh-after-reboot".as_slice()),
+            (
+                b"post-cpp-single".as_slice(),
+                b"must-survive-crash".as_slice(),
+            ),
+            (b"post-cpp-single-2".as_slice(), b"second-crash".as_slice()),
+        ] {
+            let mut rd = BytesRead::<SpanByte>::new(k);
+            assert_eq!(s.read(&mut rd, 1), Status::Ok);
+            assert_eq!(rd.bytes(), Some(expected));
+        }
     }
 
     // Part C: Two-tier `F2Kv` — aborting a concurrent `checkpoint_async(true, None)` during
@@ -1801,7 +1855,7 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
         tok
     };
     {
-        let (mut f2, summary) =
+        let (f2, summary) =
             F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
         assert_eq!(summary.checkpoint_log_token, Some(f2_cpp_tok));
         assert_eq!(summary.replayed_records, 0);
@@ -1810,6 +1864,31 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
             let mut rd_cpp = BytesRead::<SpanByte>::new(b"f2-cpp");
             assert_eq!(s.read(&mut rd_cpp, 1), Status::Ok);
             assert_eq!(rd_cpp.bytes(), Some(b"from-f2-cpp-v0".as_slice()));
+            assert_eq!(
+                s.upsert(
+                    &mut BytesUpsert::<SpanByte>::new(b"post-cpp-f2", b"must-survive-f2-crash"),
+                    2
+                ),
+                Status::Ok
+            );
+        }
+        drop(f2);
+    }
+    // Crash before taking a Rust F2 checkpoint after adopting C++'s version-0 checkpoint:
+    // the persisted fixed `cut_lsn` in `wal/manifest` must keep post-adoption writes durable.
+    {
+        let (mut f2, summary) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
+        assert_eq!(summary.checkpoint_log_token, Some(f2_cpp_tok));
+        assert_eq!(summary.replayed_records, 1);
+        {
+            let mut s = f2.start_session();
+            let mut rd_cpp = BytesRead::<SpanByte>::new(b"f2-cpp");
+            assert_eq!(s.read(&mut rd_cpp, 1), Status::Ok);
+            assert_eq!(rd_cpp.bytes(), Some(b"from-f2-cpp-v0".as_slice()));
+            let mut rd_post = BytesRead::<SpanByte>::new(b"post-cpp-f2");
+            assert_eq!(s.read(&mut rd_post, 2), Status::Ok);
+            assert_eq!(rd_post.bytes(), Some(b"must-survive-f2-crash".as_slice()));
 
             // Poison WAL by blocking segment 1 rotation.
             fs::create_dir_all(f2_wal_dir.join("wal.0000000000000001.log")).unwrap();
@@ -1838,6 +1917,68 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
         }
         assert_eq!(f2.checkpoint(), Err(Status::IoError));
     }
+
+    // Part D: `F2Kv::open_with_wal` must fail closed when `wal/manifest` references a
+    // committed checkpoint and the store is opened in memory-hot mode or missing on disk.
+    let f2_guard_root = dir.0.join("f2-manifest-fail-closed");
+    let f2_guard_wal = f2_guard_root.join("wal");
+    let make_guard_f2 = || {
+        let mut cfg = F2Config::new(&f2_guard_root);
+        cfg.hot_index_buckets = 64;
+        cfg.cold_index_buckets = 64;
+        cfg.hot_log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        cfg.cold_log = cfg.hot_log;
+        cfg.cold_index_log = cfg.hot_log;
+        cfg
+    };
+    let make_guard_wal = || WalConfig {
+        dir: Some(f2_guard_wal.clone()),
+        segment_bytes: 64 * 1024,
+        pre_allocate: false,
+    };
+    {
+        let (mut f2, _) =
+            F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_guard_f2(), make_guard_wal())
+                .unwrap();
+        {
+            let mut s = f2.start_session();
+            assert_eq!(
+                s.upsert(&mut BytesUpsert::<SpanByte>::new(b"k", b"v"), 1),
+                Status::Ok
+            );
+        }
+        f2.checkpoint().unwrap();
+    }
+    // 1) Opening in memory-hot mode with a checkpointed WAL manifest must fail with InvalidInput.
+    let mut mem_hot_cfg = make_guard_f2();
+    mem_hot_cfg.hot_dir = PathBuf::new();
+    let mem_err = match F2Kv::<SpanByteKey, SpanByte>::open_with_wal(mem_hot_cfg, make_guard_wal())
+    {
+        Ok(_) => panic!("expected InvalidInput when opening checkpointed WAL in memory-hot mode"),
+        Err(err) => err,
+    };
+    assert_eq!(mem_err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 2) Removing all F2 checkpoint metadata while `wal/manifest` still references one must fail with NotFound.
+    fs::remove_file(f2_guard_root.join("f2-checkpoints")).unwrap();
+    for rel in [
+        "hot/cpr-checkpoints",
+        "hot/index-checkpoints",
+        "cold/cpr-checkpoints",
+        "cold/index-checkpoints",
+    ] {
+        let _ = fs::remove_dir_all(f2_guard_root.join(rel));
+    }
+    let missing_err =
+        match F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_guard_f2(), make_guard_wal()) {
+            Ok(_) => panic!("expected NotFound when F2 manifest checkpoint is missing on disk"),
+            Err(err) => err,
+        };
+    assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
 }
 
 // ============================================================================
