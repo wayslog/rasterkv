@@ -707,16 +707,12 @@ impl<S: sealed::Mode> HotRmwReservation<S> {
                         result => return result,
                     }
                 }
-                Promotion::Done(status, lsn) => {
+                Promotion::Done(status, ticket) => {
                     {
                         let _epoch = hot.store.epoch.ensure_slot_protected(hot.slot_index());
                         reservation.finish(hot);
                     }
-                    return PublishOutcome::Done(
-                        hot.store
-                            .wait_wal_lsn_parked(lsn)
-                            .map_or_else(|err| err, |()| status),
-                    );
+                    return PublishOutcome::Done(ticket.wait_parked(hot.store, status));
                 }
                 Promotion::RetryLater => {
                     return reservation.defer(hot, ctx, cold.unwrap(), on_suspend);

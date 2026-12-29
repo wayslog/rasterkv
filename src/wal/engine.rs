@@ -477,7 +477,9 @@ impl WalOpenState {
 
 /// Concurrent Group-Commit Write-Ahead Log engine.
 pub(crate) struct WalEngine {
-    stripes: Box<[Mutex<()>]>,
+    // A publication counter per stripe detects changes while its owner
+    // temporarily releases the mutex for an allocation.
+    stripes: Box<[Mutex<u64>]>,
     poisoned: AtomicBool,
     batch: Mutex<BatchState>,
     cv: Condvar,
@@ -654,7 +656,7 @@ impl WalEngine {
         }
 
         let stripes = (0..STRIPE_COUNT)
-            .map(|_| Mutex::new(()))
+            .map(|_| Mutex::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
@@ -706,7 +708,7 @@ impl WalEngine {
     }
 
     #[inline]
-    pub(crate) fn lock_stripe(&self, hash: u64) -> MutexGuard<'_, ()> {
+    pub(crate) fn lock_stripe(&self, hash: u64) -> MutexGuard<'_, u64> {
         self.stripes[(hash as usize) & (STRIPE_COUNT - 1)]
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -2,6 +2,9 @@
 //! `FasterKv::open_with_wal`, `FasterKv::with_device_and_wal`, and
 //! `F2Kv::open_with_wal`.
 
+#[path = "wal_durability/anchors.rs"]
+mod anchors;
+
 use rasterkv::prelude::*;
 use rasterkv::{
     AutoCompactionConfig, DeleteOptions, DeviceOptions, F2Config, F2Kv, F2Session, FileDevice,
@@ -570,7 +573,12 @@ fn concurrent_group_commit_same_key_rmw_and_cpr_cut_recover_exact_counts() {
 
         let ckpt_store = store.clone();
         let ckpt_done = done.clone();
+        // Admission requires REST. Start the checkpoint race only after
+        // every writer has obtained its own session.
+        let writers_ready = Arc::new(std::sync::Barrier::new(THREADS as usize + 1));
+        let checkpoint_ready = writers_ready.clone();
         let checkpointer = std::thread::spawn(move || {
+            checkpoint_ready.wait();
             let mut last_tok = None;
             while !ckpt_done.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -588,8 +596,10 @@ fn concurrent_group_commit_same_key_rmw_and_cpr_cut_recover_exact_counts() {
         std::thread::scope(|scope| {
             for tid in 0..THREADS {
                 let st = store.clone();
+                let ready = writers_ready.clone();
                 scope.spawn(move || {
                     let mut s = st.start_session();
+                    ready.wait();
                     for i in 0..OPS_PER_THREAD {
                         let serial = i * 2 + 1;
                         // Shared hot key `0` incremented by +1 on every iteration across all threads!
@@ -977,6 +987,9 @@ fn split_checkpoint_wal_cut_memory_hot_f2_and_config_validation() {
         let (f2, summary) =
             F2Kv::<u64, AtomicU64>::open_with_wal(make_mem_f2(), WalConfig::default()).unwrap();
         assert_eq!(summary.replayed_records, 602);
+        assert!(f2.hot_store().begin_address().page() > 0);
+        assert_eq!(f2.session_history_evictions(), 0);
+        assert_eq!(f2.num_active_sessions(), 0);
         assert!(
             f2.hot_store().head_address() <= f2.hot_store().begin_address(),
             "replay must never evict live memory-only hot pages to NullDevice"
@@ -1635,6 +1648,13 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
             "open_with_wal must select newer C++ version-0 checkpoint over stale manifest token"
         );
         assert_eq!(summary.replayed_records, 0);
+        anchors::assert_manifest(
+            &nested_single.join("wal"),
+            cpp_tok,
+            cpp_tok,
+            0,
+            summary.durable_lsn,
+        );
         let mut s = store.start_session();
         let mut rd_cpp = BytesRead::<SpanByte>::new(b"cpp-key");
         assert_eq!(s.read(&mut rd_cpp, 1), Status::Ok);
@@ -1732,14 +1752,15 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
                 Status::Ok
             );
         }
-        let _t0 = f2.checkpoint().unwrap();
+        let anchor = f2.checkpoint().unwrap();
         let saved_manifest = fs::read(f2_wal_dir.join("manifest")).unwrap();
 
-        // Start concurrent checkpoint with 2s lazy window, drive active session until Phase 1
-        // hot CPR completes (`ColdStoreCheckpoint`, so `hot.version` is now `2`), write
-        // `"stale-lazy-v2"`, and drop `f2` immediately so `Drop` aborts Phase 2!
+        // A session drop drains outstanding callbacks and can finish Phase 2.
+        // Block catalog publication explicitly so the anchor remains on disk.
+        let obstruction = f2_root.join("f2-checkpoints.tmp");
+        fs::create_dir(&obstruction).unwrap();
         let mut s = f2.start_session();
-        let _aborted_tok = f2.checkpoint_async(true, None).unwrap();
+        let aborted = f2.checkpoint_async(true, None).unwrap();
         while f2.checkpoint_phase() == rasterkv::F2CheckpointPhase::HotStoreCheckpoint {
             s.refresh();
             std::thread::yield_now();
@@ -1751,8 +1772,21 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
             ),
             Status::Ok
         );
+        assert!(s.complete_pending(true));
         drop(s);
-        drop(f2);
+        assert_eq!(f2.wait_for_checkpoint(), Err(Status::IoError));
+        fs::remove_dir(obstruction).unwrap();
+        assert_eq!(f2.latest_checkpoint(), Ok(anchor));
+        assert!(
+            !f2_root
+                .join("hot/cpr-checkpoints")
+                .join(aborted.to_string())
+                .exists()
+        );
+        assert_eq!(
+            fs::read(f2_wal_dir.join("manifest")).unwrap(),
+            saved_manifest
+        );
         saved_manifest
     };
     // Reboot #1 after aborted Phase-2 checkpoint: overwrite `"f2-k"` with `"fresh-f2"`, commit
@@ -1859,6 +1893,7 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
             F2Kv::<SpanByteKey, SpanByte>::open_with_wal(make_f2(), make_f2_wal()).unwrap();
         assert_eq!(summary.checkpoint_log_token, Some(f2_cpp_tok));
         assert_eq!(summary.replayed_records, 0);
+        anchors::assert_manifest(&f2_wal_dir, f2_cpp_tok, f2_cpp_tok, 0, summary.durable_lsn);
         {
             let mut s = f2.start_session();
             let mut rd_cpp = BytesRead::<SpanByte>::new(b"f2-cpp");

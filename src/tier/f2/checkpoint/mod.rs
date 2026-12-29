@@ -20,6 +20,9 @@ use crate::store::auto_compact::AutoCompaction;
 use crate::store::checkpoint_dirs::CheckpointDirs;
 use crate::store::compact::CompactionResult;
 use crate::store::cpr::{ExtraSessions, LogCallback, SessionLogCallback};
+use crate::store::wal_hook::{
+    WalBaseline, WalBaselines, WalCheckpointPolicy, WalRecoveryTarget, recover_and_install_wal,
+};
 use crate::store::{FasterKv, Status, StoreConfig};
 use crate::tier::cold_store::{ColdStore, ColdStoreConfig};
 use crate::types::address::Address;
@@ -614,13 +617,6 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             .hot
             .checkpoint_dirs()
             .ok_or(Status::InvalidArgument)?;
-        let cold_dirs = self
-            .inner
-            .cold
-            .data_store()
-            .checkpoint_dirs()
-            .ok_or(Status::InvalidArgument)?;
-        let index_dirs = self.inner.cold.cold_index().checkpoint_dirs();
         let mut disk_tokens = hot_checkpoint_tokens(&hot_dirs.root).map_err(|_| Status::IoError)?;
         if self.checkpoint_phase() != F2CheckpointPhase::Rest {
             let pending = self
@@ -638,33 +634,13 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         // because upstream C++ `FasterKv::Recover` (`cc/src/core/faster.h:3483-3485`)
         // calls `checkpoint_.RecoverDone()` (`log_metadata.version = UINT32_MAX`)
         // prior to `version + 1`, resetting C++ post-recovery checkpoint versions to 0.
-        let rank = |hot: Component, cold: Component| {
-            (hot.end, hot.begin, cold.end, cold.begin, hot.version)
-        };
         let current = catalog.as_ref().map(|catalog| {
             let current = &catalog.current;
-            (current.token, rank(current.hot, current.cold))
+            (current.token, joint_rank(current.hot, current.cold))
         });
         if disk_tokens.is_empty() {
             return current.map(|(token, _)| token).ok_or(Status::NotFound);
         }
-        let read_candidate = |tok: Guid| -> Result<_, Status> {
-            let (hot, _, hot_log) = read_component_metadata(hot_dirs, self.inner.hot.hlog(), tok)?;
-            let (cold, _, cold_log) =
-                read_component_metadata(cold_dirs, self.inner.cold.data_store().hlog(), tok)?;
-            let paired_idx = self.inner.cold.paired_index_token(tok)?;
-            let (_, _, index_log) = read_component_metadata(
-                index_dirs,
-                self.inner.cold.cold_index().log(),
-                paired_idx,
-            )?;
-            let logs = [
-                (hot_dirs, tok, hot_log),
-                (cold_dirs, tok, cold_log),
-                (index_dirs, paired_idx, index_log),
-            ];
-            Ok((rank(hot, cold), tok, logs))
-        };
         let mut candidates = Vec::new();
         for tok in disk_tokens {
             if catalog.as_ref().is_some_and(|cat| {
@@ -673,27 +649,22 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             }) {
                 continue;
             }
-            let candidate = match read_candidate(tok) {
+            let candidate = match self.read_joint_candidate(tok, None) {
                 Ok(candidate) => candidate,
                 Err(Status::Corruption | Status::NotFound) => continue,
                 Err(err) => return Err(err),
             };
-            if current.is_none_or(|(_, rank)| candidate.0 > rank) {
+            if current.is_none_or(|(_, rank)| candidate.rank > rank) {
                 candidates.push(candidate);
             }
         }
-        candidates.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
-        'candidate: for (_, token, logs) in candidates {
-            for (dirs, layer_token, log) in logs {
-                for session in log.session_serials(&dirs.log(layer_token)) {
-                    match session.map_err(read_error) {
-                        Ok(_) => {}
-                        Err(Status::Corruption) => continue 'candidate,
-                        Err(err) => return Err(err),
-                    }
-                }
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.rank));
+        for candidate in candidates {
+            match candidate.check_sessions() {
+                Ok(()) => return Ok(candidate.token),
+                Err(Status::Corruption) => continue,
+                Err(err) => return Err(err),
             }
-            return Ok(token);
         }
         current.map(|(token, _)| token).ok_or(Status::Corruption)
     }
@@ -724,11 +695,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         config: F2Config,
         wal_config: crate::wal::WalConfig,
     ) -> io::Result<(Self, crate::wal::WalRecoverySummary)> {
-        use crate::store::wal_hook::{
-            check_wal_replay_delete, check_wal_replay_upsert, decode_wal_replay_delete,
-            decode_wal_replay_upsert, map_status, status_to_io_error,
-        };
-        use crate::wal::{WalCheckpointRef, WalEngine, WalOpKind, WalRecoverySummary};
+        use crate::wal::WalEngine;
 
         config.validate()?;
         wal_config.validate()?;
@@ -749,157 +716,168 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         // WAL pruning cannot lose newly created ancestor directory entries on
         // power loss even when `WalConfig::dir` lives outside `F2Config::root`.
         let dirs = open_directories(&config, true)?;
-        let mut wal_state = WalEngine::open(wal_dir, &wal_config)?;
-        let durable_at_open = wal_state.engine.durable_lsn();
+        let wal_state = WalEngine::open(wal_dir, &wal_config)?;
         let mut store = Self::open_without_bg_resolved(config, dirs)?;
-
-        let (recovered_tok, committed_hot_ver, skip_lsn, adopt_manifest_ckpt) =
-            if store.inner.hot_memory_only {
-                if wal_state.manifest_checkpoint.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "F2Kv memory-hot mode cannot open a WAL manifest referencing a checkpoint",
-                    ));
-                }
-                (None, None, 0, None)
-            } else {
-                match store.latest_checkpoint() {
-                    Ok(tok) => {
-                        map_status(
-                            store.core_mut().recover_inner(tok),
-                            "F2Kv checkpoint recovery failed",
-                        )?;
-                        let hot_ver = store.inner.hot.system_state().version.wrapping_sub(1);
-                        // Preserve `manifest_checkpoint.cut_lsn` when a newer Rust joint
-                        // checkpoint superseded `manifest_checkpoint` (`hot_ver > m.committed_version`),
-                        // or skip up to `durable_at_open` when an external C++ FASTER
-                        // `Recover` reset CPR `version` backwards (`hot_ver <= m.committed_version`)
-                        // and published a newer joint checkpoint `tok != m.log_token`, so stale
-                        // pre-C++ `Phase::Prepare` frames (`lsn > m.cut_lsn`) never overwrite C++.
-                        let (cut_lsn, adopt) = match wal_state.manifest_checkpoint {
-                            Some(m) if tok == m.log_token => (m.cut_lsn, None),
-                            Some(m) if (hot_ver.wrapping_sub(m.committed_version) as i32) <= 0 => {
-                                let ckpt = WalCheckpointRef {
-                                    index_token: tok,
-                                    log_token: tok,
-                                    committed_version: hot_ver,
-                                    cut_lsn: durable_at_open,
-                                };
-                                (durable_at_open, Some(ckpt))
-                            }
-                            Some(m) => {
-                                let ckpt = WalCheckpointRef {
-                                    index_token: tok,
-                                    log_token: tok,
-                                    committed_version: hot_ver,
-                                    cut_lsn: m.cut_lsn,
-                                };
-                                (m.cut_lsn, Some(ckpt))
-                            }
-                            None => {
-                                let ckpt = WalCheckpointRef {
-                                    index_token: tok,
-                                    log_token: tok,
-                                    committed_version: hot_ver,
-                                    cut_lsn: 0,
-                                };
-                                (0, Some(ckpt))
-                            }
-                        };
-                        (Some(tok), Some(hot_ver), cut_lsn, adopt)
-                    }
-                    Err(Status::NotFound) => {
-                        if wal_state.manifest_checkpoint.is_some() {
-                            return Err(status_to_io_error(
-                                Status::NotFound,
-                                "F2Kv manifest checkpoint is missing on disk",
-                            ));
-                        }
-                        (None, None, 0, None)
-                    }
-                    Err(status) => {
-                        return Err(status_to_io_error(
-                            status,
-                            "F2Kv latest checkpoint discovery failed",
-                        ));
-                    }
-                }
-            };
-
-        let replay_outcome = {
-            let hot_mem_only = store.inner.hot_memory_only;
-            let hot_compact_span = store.inner.hot.hlog().frames().saturating_sub(3).max(1);
-            let mut session = Some(store.start_session());
-            let outcome = wal_state.replay(committed_hot_ver, skip_lsn, &mut |rec| {
-                // When the hot tier is backed by `NullDevice` (`hot_dir` empty),
-                // migrate full hot pages to the persistent cold store before
-                // `HybridLog::head` can evict live replayed records into `NullDevice`.
-                if hot_mem_only {
-                    let hot = &store.inner.hot;
-                    let begin_page = hot.begin_address().page();
-                    let tail_page = hot.tail_address().page();
-                    if tail_page.saturating_sub(begin_page) >= hot_compact_span {
-                        session.take();
-                        let cutoff = crate::types::address::Address::new(tail_page, 0);
-                        hot.shift_read_only_to(cutoff);
-                        map_status(hot.wait_for_flushes(), "F2 hot WAL replay flush failed")?;
-                        let safe = hot.safe_read_only_address().min(cutoff);
-                        if safe > hot.begin_address() {
-                            let _ = map_status(
-                                store.compact_hot(safe, 1),
-                                "F2 hot WAL replay compaction failed",
-                            )?;
-                        }
-                        session = Some(store.start_session());
-                    }
-                }
-                let s = session.as_mut().expect("active F2 WAL replay session");
-                match rec.kind {
-                    WalOpKind::Upsert => {
-                        let mut ctx = decode_wal_replay_upsert::<K, V>(rec.key, rec.value)?;
-                        check_wal_replay_upsert(
-                            s.upsert(&mut ctx, rec.lsn),
-                            "F2 WAL upsert replay failed",
-                        )
-                    }
-                    WalOpKind::Delete { .. } => {
-                        let ctx = decode_wal_replay_delete::<K>(rec.key)?;
-                        check_wal_replay_delete(
-                            s.delete(&ctx, rec.lsn),
-                            "F2 WAL delete replay failed",
-                        )
-                    }
-                }
-            })?;
-            if let Some(mut s) = session {
-                s.complete_pending(true);
-            }
-            outcome
-        };
-        store
-            .inner
-            .hot
-            .advance_rest_version_at_least(replay_outcome.min_next_version);
-
-        if let Some(adopted) = adopt_manifest_ckpt {
-            wal_state.engine.commit_checkpoint(adopted)?;
-        }
-
-        let engine = Arc::new(wal_state.engine);
-        let durable_lsn = engine.durable_lsn();
-        store.inner.hot.install_wal_engine(engine, false);
+        let summary = recover_and_install_wal(&mut store, wal_state)?;
         if store.inner.hot_compaction.is_some() || store.inner.cold_compaction.is_some() {
             store.start_background_compaction();
         }
-        Ok((
-            store,
-            WalRecoverySummary {
-                checkpoint_index_token: recovered_tok,
-                checkpoint_log_token: recovered_tok,
-                replayed_records: replay_outcome.replayed_records,
-                durable_lsn,
-            },
-        ))
+        Ok((store, summary))
+    }
+}
+
+type JointRank = (Address, Address, Address, Address, u64);
+
+fn joint_rank(hot: Component, cold: Component) -> JointRank {
+    (hot.end, hot.begin, cold.end, cold.begin, hot.version)
+}
+
+/// Read component metadata directly even when a cached catalog entry exists.
+/// An apparently newer generation cannot establish that an anchor is intact.
+struct JointCandidate<'a> {
+    token: Guid,
+    rank: JointRank,
+    logs: [(&'a CheckpointDirs, Guid, LogMetadata); 3],
+}
+
+impl JointCandidate<'_> {
+    fn check_sessions(&self) -> Result<(), Status> {
+        for (dirs, token, log) in &self.logs {
+            for session in log.session_serials(&dirs.log(*token)) {
+                session.map_err(read_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<K: Key, V: Value> F2Kv<K, V> {
+    fn read_joint_candidate(
+        &self,
+        token: Guid,
+        catalog: Option<&Generation>,
+    ) -> Result<JointCandidate<'_>, Status> {
+        let hot_dirs = self
+            .inner
+            .hot
+            .checkpoint_dirs()
+            .ok_or(Status::InvalidArgument)?;
+        let cold_dirs = self
+            .inner
+            .cold
+            .data_store()
+            .checkpoint_dirs()
+            .ok_or(Status::InvalidArgument)?;
+        let index_dirs = self.inner.cold.cold_index().checkpoint_dirs();
+        let hot_token = catalog.map_or(token, |g| g.hot.token);
+        let cold_token = catalog.map_or(token, |g| g.cold.token);
+        let index_token = self.inner.cold.paired_index_token(cold_token)?;
+        let (hot, _, hot_log) =
+            read_component_metadata(hot_dirs, self.inner.hot.hlog(), hot_token)?;
+        let (cold, _, cold_log) =
+            read_component_metadata(cold_dirs, self.inner.cold.data_store().hlog(), cold_token)?;
+        let (index, _, index_log) =
+            read_component_metadata(index_dirs, self.inner.cold.cold_index().log(), index_token)?;
+        if catalog.is_some_and(|g| (g.hot, g.cold, g.index) != (hot, cold, index)) {
+            return Err(Status::Corruption);
+        }
+        Ok(JointCandidate {
+            token,
+            rank: joint_rank(hot, cold),
+            logs: [
+                (hot_dirs, hot_token, hot_log),
+                (cold_dirs, cold_token, cold_log),
+                (index_dirs, index_token, index_log),
+            ],
+        })
+    }
+}
+
+impl<K: Key, V: Value> WalRecoveryTarget<K, V> for F2Kv<K, V> {
+    type Rank = JointRank;
+    const CHECKPOINT_POLICY: WalCheckpointPolicy = WalCheckpointPolicy::DeferredJoint;
+
+    fn probe_disk_baselines(
+        &self,
+        anchor: Option<(Guid, Guid)>,
+    ) -> Result<WalBaselines<Self::Rank>, Status> {
+        let Some(p) = &self.inner.persistent else {
+            if anchor.is_some() {
+                return Err(Status::InvalidArgument);
+            }
+            return Ok(WalBaselines {
+                latest: None,
+                anchor: None,
+            });
+        };
+        let latest = match self.latest_checkpoint() {
+            Ok(token) => token,
+            Err(Status::NotFound) => {
+                return Ok(WalBaselines {
+                    latest: None,
+                    anchor: None,
+                });
+            }
+            Err(status) => return Err(status),
+        };
+        let catalog = p.read_catalog()?;
+        let read = |token| {
+            let generation = catalog.as_ref().and_then(|c| {
+                std::iter::once(&c.current)
+                    .chain(c.previous.as_ref())
+                    .find(|g| g.token == token)
+            });
+            let candidate = self.read_joint_candidate(token, generation)?;
+            candidate.check_sessions()?;
+            Ok(WalBaseline {
+                index_token: token,
+                log_token: token,
+                version: candidate.rank.4 as u32,
+                rank: candidate.rank,
+            })
+        };
+        let latest = read(latest)?;
+        let anchor = match anchor {
+            Some((idx, log)) if idx != log => return Err(Status::Corruption),
+            Some((_, log)) if log == latest.log_token => Some(latest),
+            Some((_, log)) => Some(read(log)?),
+            None => None,
+        };
+        Ok(WalBaselines {
+            latest: Some(latest),
+            anchor,
+        })
+    }
+
+    fn recover_checkpoint(&mut self, _: Guid, log_token: Guid) -> Result<(), Status> {
+        self.core_mut().recover_inner(log_token).map(|_| ())
+    }
+
+    fn hot_store(&self) -> &FasterKv<K, V> {
+        &self.inner.hot
+    }
+
+    fn force_delete_tombstone(&self) -> bool {
+        true
+    }
+
+    fn spill_hot_for_replay(&self, release_hot: impl FnOnce()) -> Result<(), Status> {
+        if self.inner.hot_memory_only {
+            let hot = &self.inner.hot;
+            let tail = hot.tail_address().page();
+            let span = hot.hlog().frames().saturating_sub(3).max(1);
+            if tail.saturating_sub(hot.begin_address().page()) >= span {
+                release_hot();
+                let cutoff = Address::new(tail, 0);
+                hot.shift_read_only_to(cutoff);
+                hot.wait_for_flushes()?;
+                let safe = hot.safe_read_only_address().min(cutoff);
+                if safe > hot.begin_address() {
+                    let _ = self.compact_hot(safe, 1)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -972,7 +950,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             dirs: [hot_dirs, cold_dirs, index_dirs],
             published: false,
         };
-        let wal_cut_lsn = self.hot.wal_assigned_lsn().unwrap_or(0);
+        let wal_cut = self.hot.begin_wal_checkpoint_cut()?;
         let hot_token = checkpoint_hot(&self.hot, token, extra_sessions.clone())?;
         let cold_token = self
             .cold
@@ -1007,15 +985,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
-        self.hot.prepare_wal_checkpoint_commit(wal_cut_lsn)?;
+        let prepared = wal_cut.prepare()?;
         p.publish_checkpoint(&catalog, rollback)?;
-        let _ = self
-            .hot
-            .commit_wal_checkpoint(token, token, hot.version as u32, wal_cut_lsn);
+        let committed = prepared.commit(token, token, hot.version as u32);
         p.sessions
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .commit_checkpoint(snapshot.snapshot_seq, &merged, true);
+        // Publication is durable even when the manifest update fails. Keep
+        // the old anchor available to recovery and report the WAL error.
+        committed.map_err(|_| Status::IoError)?;
         self.reclaim_retired_checkpoints(&catalog);
         self.try_truncate_logs();
         Ok(token)
@@ -1204,7 +1183,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             entries: session_snapshot.merge(std::iter::empty()).priority_ordered,
             max_total: session_snapshot.max_completed,
         };
-        let wal_cut_lsn = self.hot.wal_assigned_lsn().unwrap_or(0);
+        let wal_cut = self.hot.begin_wal_checkpoint_cut()?;
         let core_cb = self.clone();
         let hot_token = self.hot.run_cpr_checkpoint_blocking_with_token(
             Some(joint_token),
@@ -1356,18 +1335,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
-        self.hot.prepare_wal_checkpoint_commit(wal_cut_lsn)?;
+        let prepared = wal_cut.prepare()?;
         p.publish_checkpoint(&catalog, rollback)?;
-        let _ = self.hot.commit_wal_checkpoint(
-            joint_token,
-            joint_token,
-            hot_component.version as u32,
-            wal_cut_lsn,
-        );
+        let committed = prepared.commit(joint_token, joint_token, hot_component.version as u32);
         p.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .commit_checkpoint(session_snapshot.snapshot_seq, &merged, false);
+        // Publication is durable even when the manifest update fails. Keep
+        // the old anchor available to recovery and report the WAL error.
+        committed.map_err(|_| Status::IoError)?;
         self.reclaim_retired_checkpoints(&catalog);
         self.try_truncate_logs();
         Ok(())

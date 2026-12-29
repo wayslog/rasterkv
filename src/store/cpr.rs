@@ -5,6 +5,7 @@
 //! succeeds performs that transition's global work.
 use super::checkpoint_locks::CheckpointLocks;
 use super::state::{Action, Phase, SystemState};
+use super::wal_hook::WalCheckpointCut;
 use super::{FasterKv, FasterKvCore};
 use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
 use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
@@ -71,6 +72,10 @@ pub(crate) type OnRestCallback = Box<dyn FnOnce(Status) + Send>;
 /// State of the checkpoint in progress. Touched only at phase changes.
 #[derive(Default)]
 pub(super) struct CprRun {
+    wal_cut: WalCheckpointCut,
+    /// Once info.dat is published the manifest may reference this pair even
+    /// if syncing its parent directory subsequently reports an error.
+    log_published: bool,
     pub token: Guid,
     pub index_meta: IndexMetadata,
     pub log_meta: LogMetadata,
@@ -247,14 +252,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 self.advance_abandoned_if_empty();
             }
         };
+        // REST teardown removes partial files before it wakes this driver.
+        // A manifest error after publication must retain the complete pair.
         if status != Status::Ok {
-            if let Some(dirs) = self.dirs.as_ref() {
-                let _dir_gate = self
-                    .checkpoint_dir_gate
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                dirs.remove(token);
-            }
             return Err(status);
         }
         Ok(token)
@@ -315,9 +315,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .checkpoint_dir_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.has_poisoned_wal() {
-            return None;
-        }
+        let wal_cut = self.begin_auto_cpr_cut(action).ok()?;
         let rest = self.state.load();
         if rest.phase != Phase::Rest || rest.action != Action::None {
             return None;
@@ -341,7 +339,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if action != Action::CheckpointIndex {
             self.cpr_start_tail
                 .store(start_tail.max(self.hlog.head.load()));
-            self.capture_wal_checkpoint_cut();
         }
         self.cpr_log_committed.store(false, Ordering::Release);
         self.epoch.reset_phase_finished();
@@ -352,6 +349,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
             *run = CprRun {
                 token,
+                wal_cut,
                 index_meta: IndexMetadata {
                     version: rest.version,
                     table_size,
@@ -498,7 +496,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     }
                 }
                 _ => {
-                    let (token, status, elapsed_us, on_rest) = {
+                    let (token, status, elapsed_us, on_rest, log_published) = {
                         let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                         let token = run.token;
                         let elapsed_us = run
@@ -522,7 +520,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             Status::Ok
                         };
                         let on_rest = run.on_rest.take();
-                        (token, status, elapsed_us, on_rest)
+                        (token, status, elapsed_us, on_rest, run.log_published)
                     };
                     #[cfg(feature = "stats")]
                     if self.stats.enabled() {
@@ -547,6 +545,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         );
                     }
                     if status != Status::Ok
+                        && !log_published
                         && let Some(dirs) = self.dirs.as_ref()
                     {
                         let _dir_gate = self
@@ -767,6 +766,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let failed = run.failed || self.hlog.flush_failed();
             let log_meta = (!failed).then(|| run.log_meta.clone());
             let extra_sessions = std::mem::take(&mut run.extra_sessions);
+            let wal_cut = std::mem::take(&mut run.wal_cut);
             drop(run);
             // Ensure a panic during `sync_device()` / metadata write still
             // marks the checkpoint failed and unblocks waiting sessions.
@@ -786,47 +786,53 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 core: self,
                 armed: true,
             };
-            let commit_ok = if let Some(mut meta) = log_meta {
+            let prepared = log_meta.and_then(|mut meta| {
                 let log_dir = dirs.log(token);
-                let wal_ok = self.prepare_wal_before_checkpoint_commit();
-                let extra_ok = wal_ok
-                    && extra_sessions.append_to(&mut meta, |rec| rec.write_file_synced(&log_dir));
-                extra_ok
+                let prepared = wal_cut.prepare().ok()?;
+                (extra_sessions.append_to(&mut meta, |rec| rec.write_file_synced(&log_dir))
                     && self.hlog.sync_device().is_ok()
                     && dirs.sync_parents().is_ok()
                     && !self.has_poisoned_wal()
-                    && meta.write(&log_dir).is_ok()
-            } else {
-                false
-            };
-            if !commit_ok {
-                self.fail_checkpoint();
-            } else if self.external_index_buckets.is_none() {
-                // Serialize against concurrent `prune_checkpoints_except` (`checkpoint_dir_gate`
-                // -> `last_index_checkpoint`; `cpr` lock was already released above) so a paired
-                // `checkpoint_hybrid_log` never releases deferred truncation or advances the WAL
-                // manifest after its paired index checkpoint has been pruned.
-                let _dir_gate = self
-                    .checkpoint_dir_gate
+                    && meta.write(&log_dir).is_ok())
+                .then_some(prepared)
+            });
+            if let Some(prepared) = prepared {
+                self.cpr
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let committed_pair = match action {
-                    Action::CheckpointFull => Some((token, index_begin)),
-                    Action::CheckpointHybridLog => self
-                        .last_index_checkpoint
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .log_published = true;
+                if self.external_index_buckets.is_none() {
+                    // Serialize against concurrent `prune_checkpoints_except` (`checkpoint_dir_gate`
+                    // -> `last_index_checkpoint`; `cpr` lock was already released above) so a paired
+                    // `checkpoint_hybrid_log` never releases deferred truncation or advances the WAL
+                    // manifest after its paired index checkpoint has been pruned.
+                    let _dir_gate = self
+                        .checkpoint_dir_gate
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .and_then(|idx| {
-                            (idx.version == log_version
-                                && dirs.index(idx.token).join("info.dat").exists())
-                            .then_some((idx.token, idx.log_begin_address))
-                        }),
-                    _ => None,
-                };
-                if let Some((idx_tok, new_floor)) = committed_pair {
-                    self.release_deferred_truncation(new_floor);
-                    self.commit_wal_checkpoint_auto(idx_tok, token, log_version);
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let committed_pair = match action {
+                        Action::CheckpointFull => Some((token, index_begin)),
+                        Action::CheckpointHybridLog => self
+                            .last_index_checkpoint
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .and_then(|idx| {
+                                (idx.version == log_version
+                                    && dirs.index(idx.token).join("info.dat").exists())
+                                .then_some((idx.token, idx.log_begin_address))
+                            }),
+                        _ => None,
+                    };
+                    if let Some((idx_tok, new_floor)) = committed_pair {
+                        if prepared.commit(idx_tok, token, log_version).is_ok() {
+                            self.release_deferred_truncation(new_floor);
+                        } else {
+                            self.fail_checkpoint();
+                        }
+                    }
                 }
+            } else {
+                self.fail_checkpoint();
             }
             guard.armed = false;
             self.cpr_log_committed.store(true, Ordering::Release);
