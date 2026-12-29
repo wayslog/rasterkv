@@ -68,18 +68,31 @@ mkdir -p "$SKILLS_TARGET_DIR"
 NEW_MANIFEST="$(mktemp)"
 trap 'rm -f "${NEW_MANIFEST:-}"' EXIT
 
+is_managed_skill() {
+  [ -f "$MANIFEST_FILE" ] && grep -qxF -- "$1" "$MANIFEST_FILE"
+}
+
+FOUND_SKILLS=0
 for category in engineering productivity; do
   for skill_dir in "$SKILLS_CACHE_DIR/skills/$category"/*; do
     [ -d "$skill_dir" ] || continue
     [ -f "$skill_dir/SKILL.md" ] || continue
+    FOUND_SKILLS=$((FOUND_SKILLS + 1))
     skill_name="$(basename "$skill_dir")"
+    target_path="$SKILLS_TARGET_DIR/$skill_name"
+    if [ -e "$target_path" ] || [ -L "$target_path" ]; then
+      if ! is_managed_skill "$skill_name"; then
+        echo "Warning: skipping existing unmanaged skill at $target_path" >&2
+        continue
+      fi
+      rm -rf "$target_path"
+    fi
+    cp -R "$skill_dir" "$target_path"
     printf '%s\n' "$skill_name" >> "$NEW_MANIFEST"
-    rm -rf "$SKILLS_TARGET_DIR/$skill_name"
-    cp -R "$skill_dir" "$SKILLS_TARGET_DIR/$skill_name"
   done
 done
 
-if [ ! -s "$NEW_MANIFEST" ]; then
+if [ "$FOUND_SKILLS" -eq 0 ]; then
   echo "Error: no skills found in $SKILLS_CACHE_DIR/skills/{engineering,productivity}" >&2
   exit 1
 fi
@@ -88,7 +101,7 @@ sort -u "$NEW_MANIFEST" -o "$NEW_MANIFEST"
 if [ -f "$MANIFEST_FILE" ]; then
   while IFS= read -r old_skill; do
     [ -n "$old_skill" ] || continue
-    if ! grep -qxF "$old_skill" "$NEW_MANIFEST"; then
+    if ! grep -qxF -- "$old_skill" "$NEW_MANIFEST"; then
       rm -rf "$SKILLS_TARGET_DIR/$old_skill"
     fi
   done < "$MANIFEST_FILE"
