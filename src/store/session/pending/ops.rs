@@ -8,7 +8,7 @@ use crate::types::address::Address;
 use crate::types::kv::{
     DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value,
 };
-use crate::types::record::Layout;
+use crate::types::record::{Layout, Record};
 use crate::types::status::Status;
 use std::sync::atomic::Ordering;
 
@@ -39,25 +39,25 @@ pub(crate) trait PendingOp<K: Key, V: Value> {
 }
 
 /// Where a disk lookup for `key` landed.
-enum Lookup<V> {
-    // The value pointer remains valid only while the disk record is borrowed.
-    Found(*const V, bool),
+enum Lookup<K, V> {
+    // The record remains valid only while the disk buffer is live.
+    Found(Record<K, V>, bool),
     Previous(Address),
     Missing,
     NeedMore(usize),
     Failed(Status),
 }
 
-fn lookup<K: Key, V: Value, C: KeyContext<K>>(
+fn lookup<K: Key, V: Value, C: KeyContext<K>, const KEY_ONLY: bool>(
     store: &FasterKvCore<K, V>,
     ctx: &C,
     disk: &mut Option<DiskRecord>,
     begin: Address,
-) -> Lookup<V> {
+) -> Lookup<K, V> {
     let current = disk.as_ref().map_or(Address::INVALID, |d| d.address);
     let record = match disk.as_mut() {
         None => return Lookup::Failed(Status::IoError),
-        Some(disk) => match disk.record::<K, V>(store.hlog.page_size()) {
+        Some(disk) => match disk.prefix::<K, V, KEY_ONLY>(store.hlog.page_size()) {
             Ok(record) => record,
             Err(DiskError::NeedMore(len)) => return Lookup::NeedMore(len),
             Err(DiskError::Corruption) => return Lookup::Failed(Status::Corruption),
@@ -66,9 +66,7 @@ fn lookup<K: Key, V: Value, C: KeyContext<K>>(
     let info = record.info();
     // SAFETY: the record was fully written before its page was flushed.
     if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
-        // SAFETY: as above; the buffer lives as long as `disk`.
-        let value = unsafe { record.value_ptr() };
-        return Lookup::Found(value, info.tombstone());
+        return Lookup::Found(record, info.tombstone());
     }
     let previous = info.previous();
     if !store.valid_previous(previous, current) {
@@ -86,6 +84,7 @@ pub(in crate::store::session) struct PendingRead<
     F,
     const ABORT: bool,
     const CHECK_OCCUPIED: bool = false,
+    const KEY_ONLY: bool = false,
 > {
     pub ctx: C,
     pub complete: F,
@@ -107,7 +106,8 @@ impl<
     F: FnMut(&mut C, Status),
     const ABORT: bool,
     const CHECK_OCCUPIED: bool,
-> PendingOp<K, V> for PendingRead<C, F, ABORT, CHECK_OCCUPIED>
+    const KEY_ONLY: bool,
+> PendingOp<K, V> for PendingRead<C, F, ABORT, CHECK_OCCUPIED, KEY_ONLY>
 {
     fn hash(&self) -> u64 {
         self.ctx.key_hash()
@@ -123,7 +123,7 @@ impl<
         let mode = run.mode;
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
         let begin = self.cold_begin.unwrap_or_else(|| store.hlog.begin.load());
-        let lookup = lookup(store, &self.ctx, &mut disk, begin);
+        let lookup = lookup::<_, _, _, KEY_ONLY>(store, &self.ctx, &mut disk, begin);
         if self.cold_begin.is_none()
             && matches!(lookup, Lookup::Missing | Lookup::Failed(Status::IoError))
         {
@@ -144,14 +144,12 @@ impl<
                 }
             }
             Lookup::Missing => Status::NotFound,
-            Lookup::Found(value, false) => {
-                // SAFETY: The disk buffer owns the complete immutable value.
-                unsafe { self.ctx.get_from_log(value, false) };
-                if store.read_cache.is_some()
-                    && let Some(record) = disk
-                        .as_mut()
-                        .and_then(|disk| disk.record::<K, V>(store.hlog.page_size()).ok())
-                {
+            Lookup::Found(_, false) if KEY_ONLY => Status::Ok,
+            Lookup::Found(record, false) => {
+                // SAFETY: the full lookup validated the complete immutable
+                // value in the still-live disk buffer.
+                unsafe { self.ctx.get_from_log(record.value_ptr(), false) };
+                if store.read_cache.is_some() {
                     let _ = store.insert_cached(self.observed, &record, false);
                 }
                 Status::Ok
@@ -159,7 +157,11 @@ impl<
             Lookup::Previous(address) => {
                 return Step::Read {
                     address,
-                    len: Layout::<K, V>::min_io_size(),
+                    len: if KEY_ONLY {
+                        Layout::<K, V>::min_disk_key_size()
+                    } else {
+                        Layout::<K, V>::min_io_size()
+                    },
                     marked: mode.holds_old,
                 };
             }
@@ -247,53 +249,54 @@ impl<
             marked,
         } = run;
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
-        let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
-            Lookup::Found(value, tombstone) => {
-                // SAFETY: The disk buffer stays live through the append.
-                unsafe {
-                    store.rmw_from_disk::<CREATE, ROUTED, C>(
-                        slot,
-                        &mut self.ctx,
-                        mode,
-                        self.observed,
-                        Some((value, tombstone)),
-                        Some(marked),
-                        #[cfg(feature = "stats")]
-                        invalidations,
-                    )
+        let outcome =
+            match lookup::<_, _, _, false>(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
+                Lookup::Found(record, tombstone) => {
+                    // SAFETY: The disk buffer stays live through the append.
+                    unsafe {
+                        store.rmw_from_disk::<CREATE, ROUTED, C>(
+                            slot,
+                            &mut self.ctx,
+                            mode,
+                            self.observed,
+                            Some((record.value_ptr(), tombstone)),
+                            Some(marked),
+                            #[cfg(feature = "stats")]
+                            invalidations,
+                        )
+                    }
                 }
-            }
-            Lookup::Missing => {
-                // SAFETY: `None` carries no pointer.
-                unsafe {
-                    store.rmw_from_disk::<CREATE, ROUTED, C>(
-                        slot,
-                        &mut self.ctx,
-                        mode,
-                        self.observed,
-                        None,
-                        Some(marked),
-                        #[cfg(feature = "stats")]
-                        invalidations,
-                    )
+                Lookup::Missing => {
+                    // SAFETY: `None` carries no pointer.
+                    unsafe {
+                        store.rmw_from_disk::<CREATE, ROUTED, C>(
+                            slot,
+                            &mut self.ctx,
+                            mode,
+                            self.observed,
+                            None,
+                            Some(marked),
+                            #[cfg(feature = "stats")]
+                            invalidations,
+                        )
+                    }
                 }
-            }
-            Lookup::Previous(address) => {
-                return Step::Read {
-                    address,
-                    len: Layout::<K, V>::min_io_size(),
-                    marked: mode.holds_old,
-                };
-            }
-            Lookup::NeedMore(len) => {
-                return Step::Read {
-                    address,
-                    len,
-                    marked: mode.holds_old,
-                };
-            }
-            Lookup::Failed(status) => Outcome::Done(status),
-        };
+                Lookup::Previous(address) => {
+                    return Step::Read {
+                        address,
+                        len: Layout::<K, V>::min_io_size(),
+                        marked: mode.holds_old,
+                    };
+                }
+                Lookup::NeedMore(len) => {
+                    return Step::Read {
+                        address,
+                        len,
+                        marked: mode.holds_old,
+                    };
+                }
+                Lookup::Failed(status) => Outcome::Done(status),
+            };
         if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
             return self.retry(
                 store,

@@ -6,6 +6,7 @@
 //! Boundary shifts run as epoch actions so that no protected session can still
 //! use a closed frame.
 
+mod batch;
 mod flusher;
 pub mod read_cache;
 mod storage;
@@ -528,6 +529,10 @@ impl HybridLog {
         ));
         let frames = self.frames();
         let desired = Address::new((tail_page + 2).saturating_sub(frames), 0);
+        self.shift_head(desired, before_evict);
+    }
+
+    fn shift_head(&self, desired: Address, before_evict: &impl Fn(Address, Address)) {
         // Only advance `head` across complete pages whose full `[0, page_size)`
         // range is durable on disk. Advancing `head` to a mid-page
         // `flushed_until` offset frees zero frames (reclamation keys on

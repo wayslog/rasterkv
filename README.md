@@ -49,6 +49,7 @@ cargo test --locked
 cargo test --locked --release
 cargo run --locked --example basic
 cargo run --locked --example variable
+cargo run --locked --example write_batch
 cargo run --locked --example async_pending
 cargo run --locked --example cpr_recovery
 cargo run --locked --example log_scan
@@ -58,6 +59,12 @@ cargo run --locked --features stats --example observability
 cargo run --locked --example f2_tiered
 cargo run --locked --bin raster-inspect -- --help
 ```
+
+## Write batches
+
+Use `Session::write` or `F2Session::write` to submit a `WriteBatch` with one serial number. A checkpoint includes the entire batch or none of it. On a WAL-enabled store the default policy waits for a single compound WAL frame to become durable. Readers can observe individual keys during publication (Read Committed).
+
+The [write batch example](examples/write_batch.rs) shows save points, same-key updates, `WalWriteMode::Buffered`, explicit `sync_wal()`, and recovery. A pending submission owns its input, so you can immediately reuse the builder with `clear()`. Drive completion on the submitting session and check the final `BatchHandle::status()`.
 
 ## Custom operation contexts
 

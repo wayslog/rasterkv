@@ -7,7 +7,9 @@
 pub use crate::LogConfig;
 pub use crate::store::{FasterKv, Session, Status, StoreConfig};
 pub use crate::types::{
-    AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, DeleteContext, KeyContext,
-    ReadContext, RmwContext, SpanByte, SpanByteKey, UpsertContext, ValueSlot, WalCodec,
+    AtomicSpanByte, BatchHandle, BatchSubmit, BytesDelete, BytesRead, BytesRmw, BytesUpsert,
+    DeleteContext, KeyContext, ReadContext, RmwContext, SpanByte, SpanByteKey, SpanByteValue,
+    UpsertContext, ValueSlot, WalCodec, WalWriteMode, WriteBatch, WriteBatchError,
+    WriteBatchHandler, WriteOptions,
 };
 pub use crate::wal::{WalConfig, WalRecoverySummary};

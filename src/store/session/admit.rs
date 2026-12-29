@@ -155,6 +155,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             read_pattern: Default::default(),
             pending: PendingEntries::new(),
             reservations: Default::default(),
+            batches: Vec::new(),
             responses: Arc::default(),
             ready_response: None,
             retry: Vec::new(),
@@ -224,7 +225,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// detaching.
     #[allow(clippy::result_large_err)]
     pub fn pause(self) -> Result<PausedSession<'a, K, V>, (Self, Status)> {
-        if !self.pending.is_empty() || !self.retry.is_empty() {
+        if self.pending_count() != 0 || !self.retry.is_empty() {
             return Err((self, Status::Pending));
         }
         let store = self.store;

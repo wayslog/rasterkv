@@ -16,6 +16,10 @@
 //!   [`F2Kv::open_with_wal`] coalesce concurrent writes into batch-`fdatasync`'d
 //!   CRC32C frames while keeping C++ FASTER checkpoint and HLog directories 100%
 //!   binary-compatible; custom types used without WAL need not implement [`WalCodec`].
+//! - **Atomic write batches** ([`WriteBatch`]) fold repeated updates to a key,
+//!   share one session serial and CPR version, and use a single compound frame
+//!   when logged. [`Session::write`] and [`F2Session::write`] report one
+//!   [`BatchSubmit`] result. Readers can observe individual keys during publication.
 //! - **Safe built-in types & variable-length records**: scalar and `[u8; N]` keys/values
 //!   plus zero-`unsafe` inline variable-length [`SpanByteKey`], [`SpanByte`],
 //!   [`AtomicSpanByte`], and contexts ([`BytesRead`], [`BytesUpsert`],

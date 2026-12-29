@@ -103,6 +103,15 @@ impl DiskRecord {
         &mut self,
         page_size: u64,
     ) -> Result<Record<K, V>, DiskError> {
+        self.prefix::<K, V, false>(page_size)
+    }
+
+    /// Only a full record permits dereferencing the value pointer. A key
+    /// prefix is sufficient to follow collisions and test for tombstones.
+    fn prefix<K: Key, V: Value, const KEY_ONLY: bool>(
+        &mut self,
+        page_size: u64,
+    ) -> Result<Record<K, V>, DiskError> {
         debug_assert!(self.buffer.align() >= Layout::<K, V>::RECORD_ALIGN);
         let limit = page_size.saturating_sub(self.address.offset()) as usize;
         if self.len < 8 {
@@ -115,14 +124,17 @@ impl DiskRecord {
             return Err(DiskError::Corruption);
         }
         // SAFETY: required_bytes accesses only headers present in len bytes.
-        let needed =
-            unsafe { record.required_bytes(self.len, limit) }.map_err(|_| DiskError::Corruption)?;
+        let needed = unsafe { record.required_bytes::<KEY_ONLY>(self.len, limit) }
+            .map_err(|_| DiskError::Corruption)?;
         if needed > self.len {
             return Err(DiskError::NeedMore(needed));
         }
-        // SAFETY: `needed <= self.len` guarantees the complete aligned value
-        // lies within the initialized disk buffer.
-        if !info.tombstone() && !unsafe { V::validate_persisted_ptr(record.value_ptr()) } {
+        if KEY_ONLY || info.tombstone() {
+            return Ok(record);
+        }
+        // SAFETY: the full lookup checked the complete allocation. Only a
+        // live, non-tombstone value reaches this call.
+        if !unsafe { V::validate_persisted_ptr(record.value_ptr()) } {
             return Err(DiskError::Corruption);
         }
         Ok(record)
@@ -886,7 +898,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             let drained = self.drain_responses();
             let pending_before = self.pending.len();
             let phase_before = self.phase;
-            if self.refresh_and_retry() {
+            let idle = self.refresh_and_retry();
+            if !self.batches.is_empty() {
+                self.resume_batches(None);
+            }
+            if idle && self.batches.is_empty() && self.pending.is_empty() {
                 return true;
             }
             if !wait {

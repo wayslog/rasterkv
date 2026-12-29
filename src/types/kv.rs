@@ -303,6 +303,10 @@ pub trait ReadContext<K: Key, V: Value>: KeyContext<K> {
             self.get(value);
         }
     }
+    /// Called on the session thread only when a single-key operation that
+    /// returned [`Status::Pending`] completes asynchronously. Synchronous
+    /// operations and operations inside a [`crate::WriteBatch`] never call this
+    /// method. A write batch reports one result through [`crate::BatchSubmit`].
     fn on_complete(&mut self, _status: Status) {}
 }
 
@@ -343,6 +347,10 @@ pub unsafe trait UpsertContext<K: Key, V: Value>: KeyContext<K> {
         // SAFETY: caller guarantees a complete, aligned, live mutable value.
         unsafe { self.put_atomic(&*value) }
     }
+    /// Called on the session thread only when a single-key operation that
+    /// returned [`Status::Pending`] completes asynchronously. Synchronous
+    /// operations and operations inside a [`crate::WriteBatch`] never call this
+    /// method. A write batch reports one result through [`crate::BatchSubmit`].
     fn on_complete(&mut self, _status: Status) {}
 }
 
@@ -414,6 +422,10 @@ pub unsafe trait RmwContext<K: Key, V: Value>: KeyContext<K> {
         // SAFETY: caller guarantees a complete, aligned, live mutable value.
         unsafe { self.rmw_atomic(&*value) }
     }
+    /// Called on the session thread only when a single-key operation that
+    /// returned [`Status::Pending`] completes asynchronously. Synchronous
+    /// operations and operations inside a [`crate::WriteBatch`] never call this
+    /// method. A write batch reports one result through [`crate::BatchSubmit`].
     fn on_complete(&mut self, _status: Status) {}
 }
 
@@ -439,6 +451,10 @@ pub unsafe trait DeleteContext<K: Key>: KeyContext<K> {
     fn value_size(&self) -> Option<u32> {
         None
     }
+    /// Called on the session thread only when a single-key operation that
+    /// returned [`Status::Pending`] completes asynchronously. Synchronous
+    /// operations and operations inside a [`crate::WriteBatch`] never call this
+    /// method. A write batch reports one result through [`crate::BatchSubmit`].
     fn on_complete(&mut self, _status: Status) {}
 }
 

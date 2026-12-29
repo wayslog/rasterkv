@@ -31,7 +31,7 @@ pub(crate) struct ColdValueBuf<V> {
 impl<V: Value> ColdValueBuf<V> {
     /// # Safety
     /// The caller protects the complete immutable allocation at `value`.
-    unsafe fn copy(value: *const V, pool: Option<Pool>) -> Self {
+    pub(super) unsafe fn copy(value: *const V, pool: Option<Pool>) -> Self {
         // SAFETY: The caller supplies a complete, initialized header.
         let bytes = unsafe { V::size_ptr(value) } as usize;
         let mut words = pool.as_ref().map_or_else(Vec::new, |pool| pool.take());
@@ -49,7 +49,7 @@ impl<V: Value> ColdValueBuf<V> {
         }
     }
 
-    fn as_ptr(&mut self) -> *const V {
+    pub(super) fn as_ptr(&mut self) -> *const V {
         // Preserve mutable provenance for values containing UnsafeCell.
         self.words.as_mut_ptr().cast()
     }

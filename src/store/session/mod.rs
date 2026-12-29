@@ -7,6 +7,8 @@
 //! copy their context, return `Pending`, and finish in `complete_pending`.
 
 pub(crate) mod admit;
+mod batch;
+pub(crate) use batch::BatchRoute;
 pub(crate) mod pending;
 mod reservation;
 pub(crate) use reservation::{
@@ -134,6 +136,7 @@ pub struct Session<'a, K: Key, V: Value> {
     read_pattern: super::cold_blocks::ReadPattern,
     pub(super) pending: PendingEntries<Entry<K, V>>,
     reservations: reservation::ReservationReaper<K, V>,
+    batches: Vec<batch::PendingBatch<'a, K, V>>,
     pub(super) responses: Arc<Mutex<Vec<Response>>>,
     pub(super) ready_response: Option<Response>,
     /// Pending operations to re-run after the next refresh.
@@ -167,7 +170,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     /// Number of operations still waiting in `complete_pending`.
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.batches.len()
+            - self
+                .batches
+                .iter()
+                .map(batch::PendingBatch::hot_reads)
+                .sum::<usize>()
     }
 
     #[inline(always)]
@@ -685,8 +693,10 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                     // Abandon any remaining pending entries and unlock any old-side
                     // checkpoint locks under epoch protection before demoting the slot.
                     let mut abandoned_old = false;
-                    if !self.0.pending.is_empty() {
+                    if !self.0.pending.is_empty() || !self.0.batches.is_empty() {
                         let _prot = store.epoch.scoped_protection(slot_ref);
+                        abandoned_old = self.0.batches.iter().any(batch::PendingBatch::marked);
+                        self.0.batches.clear();
                         let locks = store.locks();
                         for (_, entry) in self.0.pending.drain() {
                             if entry.marked
@@ -786,7 +796,7 @@ impl<K: Key, V: Value> PendingDriver for Session<'_, K, V> {
     }
 
     fn should_yield_immediately(&self) -> bool {
-        !self.retry.is_empty() || self.growing()
+        self.has_retry() || self.growing()
     }
 
     fn in_phase_barrier(&self) -> bool {

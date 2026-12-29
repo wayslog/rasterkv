@@ -6,8 +6,10 @@ mod engine;
 mod frame;
 mod manifest;
 
-pub(crate) use engine::{WalEngine, WalOpenState, create_dir_all_durable};
-pub(crate) use frame::WalOpKind;
+pub(crate) use engine::{
+    WalEngine, WalOpenState, WalStripeMask, WalStripes, create_dir_all_durable,
+};
+pub(crate) use frame::{MAX_BATCH_BODY, WalBatch, WalOpKind};
 pub(crate) use manifest::WalCheckpointRef;
 
 use crate::types::guid::Guid;
@@ -77,8 +79,12 @@ pub struct WalRecoverySummary {
     pub checkpoint_index_token: Option<Guid>,
     /// Restored hybrid-log (or joint F2) checkpoint token, if a prior committed checkpoint existed.
     pub checkpoint_log_token: Option<Guid>,
-    /// Number of post-checkpoint WAL records replayed into the store during recovery.
+    /// Number of replayed mutations. Each sub-record of a write batch counts
+    /// once, even though all sub-records share one LSN.
     pub replayed_records: u64,
     /// Highest durable WAL LSN after recovery completes.
     pub durable_lsn: u64,
 }
+
+#[cfg(test)]
+mod batch_tests;

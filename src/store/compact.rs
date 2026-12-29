@@ -197,6 +197,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_from(info, request.words) };
             guard.disarm();
+            // A copy changes the logical head. Serialize its CAS with a
+            // batch pre-check without logging a redundant mutation.
+            let _stripe = self.wal_copy_guard(hash);
             if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
                 return Outcome::Done(Status::Ok);
             }

@@ -95,7 +95,7 @@ pub(crate) unsafe fn decode_raw_frame<K: Key, V: Value>(
         return RawFrameStep::Corruption;
     }
     // SAFETY: `remaining` initialized bytes exist at the aligned record pointer.
-    let required = match unsafe { record.required_bytes(remaining, remaining) } {
+    let required = match unsafe { record.required_bytes::<false>(remaining, remaining) } {
         Ok(required) => required,
         Err(()) => return RawFrameStep::Corruption,
     };
