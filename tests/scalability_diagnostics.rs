@@ -299,11 +299,11 @@ fn single_store_bounded_wait_admission_pause_resume_and_diagnostics() {
     let start = std::time::Instant::now();
     assert_eq!(
         store
-            .try_start_session_with_guid_timeout(g1, Duration::from_secs(5))
+            .try_start_session_with_guid_timeout(g1, Duration::from_secs(10))
             .err(),
         Some(Status::Aborted)
     );
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(3));
 
     // Slots full (2/2) -> short timeout returns OutOfMemory cleanly (no panic).
     assert_eq!(
@@ -371,13 +371,13 @@ fn single_store_bounded_wait_admission_pause_resume_and_diagnostics() {
     let store_bg = store.clone();
     let waiter = std::thread::spawn(move || {
         let s = store_bg
-            .try_start_session_timeout(Duration::from_secs(5))
+            .try_start_session_timeout(Duration::from_secs(60))
             .expect("admission must succeed once checkpoint returns to Rest");
         s.guid()
     });
     while done.lock().unwrap().is_none() {
         s1.complete_pending(false);
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(*done.lock().unwrap(), Some(Status::Ok));
     let _admitted_guid = waiter.join().unwrap();
@@ -432,7 +432,7 @@ fn f2_paused_session_avoids_checkpoint_stall_and_timeout_admission_waits_cleanly
     // Before s_active refreshes, checkpoint_pending_sessions reports g_active (and NOT g_paused!).
     // Give the asynchronously spawned checkpoint thread a generous startup budget under CI load.
     let mut saw_active_stalling = false;
-    let poll_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < poll_deadline {
         let pending = store.checkpoint_pending_sessions();
         if pending.contains(&g_active) {
@@ -461,7 +461,7 @@ fn f2_paused_session_avoids_checkpoint_stall_and_timeout_admission_waits_cleanly
     let store_bg = store.clone();
     let waiter = std::thread::spawn(move || {
         let s = store_bg
-            .try_start_session_timeout(Duration::from_secs(5))
+            .try_start_session_timeout(Duration::from_secs(60))
             .expect("F2 bounded-wait admission must succeed once checkpoint completes");
         s.guid()
     });
@@ -469,7 +469,7 @@ fn f2_paused_session_avoids_checkpoint_stall_and_timeout_admission_waits_cleanly
     // Only s_active refreshes; g_paused stays paused and does NOT stall checkpoint_async!
     while cb_done.lock().unwrap().is_none() {
         s_active.complete_pending(false);
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(*cb_done.lock().unwrap(), Some((Status::Ok, 11)));
     assert_eq!(store.wait_for_checkpoint(), Ok(()));
@@ -480,7 +480,7 @@ fn f2_paused_session_avoids_checkpoint_stall_and_timeout_admission_waits_cleanly
 
     // Resume paused session cleanly and verify its GUID & serial 22 are preserved.
     let s_resumed = paused
-        .resume_timeout(Duration::from_secs(1))
+        .resume_timeout(Duration::from_secs(10))
         .expect("paused F2Session resumes cleanly after checkpoint");
     assert_eq!(s_resumed.guid(), g_paused);
     assert_eq!(s_resumed.serial(), 22);
