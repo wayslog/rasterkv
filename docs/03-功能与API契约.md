@@ -4,12 +4,13 @@
 
 单层存储的常用类型和操作 trait 可通过 `use rasterkv::prelude::*;` 导入。使用双层存储时，再导入 `rasterkv::{F2Config, F2Kv}`。
 
-Rust 公共入口为 crate 根 `rasterkv::*` 与分层子模块 `rasterkv::{types, device, scan, store, tier, inspect}`（及可选 `rasterkv::stats`；其中 F2 位于 `rasterkv::tier::f2`、`rasterkv::tier::cold_store`、`rasterkv::tier::cold_index`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与组合化 `DeviceOptions`（嵌入 `StoreConfig::device`、`F2Config::device`、`ColdIndexConfig::device`、`ColdStoreConfig::{index_device,data_device}`），以及可选 `--features stats` / `--features tracing` 可观测接口；分层边界详见 [ADR 0008](adr/0008-layered-module-architecture-and-clean-crate-surface.md)。C++ FASTER 二进制检查点互通见 [ADR 0009](adr/0009-cpp-faster-binary-compatibility.md)。`StorageDevice`/Azure Blob 仍按 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 排除在支持范围外。
+Rust 公共入口为 crate 根 `rasterkv::*` 与分层子模块 `rasterkv::{types, device, wal, scan, store, tier, inspect}`（及可选 `rasterkv::stats`；其中 F2 位于 `rasterkv::tier::f2`、`rasterkv::tier::cold_store`、`rasterkv::tier::cold_index`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与组合化 `DeviceOptions`（嵌入 `StoreConfig::device`、`F2Config::device`、`ColdIndexConfig::device`、`ColdStoreConfig::{index_device,data_device}`），可选旁路批次 `fdatasync` 组提交 WAL（`WalConfig`、`WalRecoverySummary`、非侵入式 `WalCodec`，详见 [ADR 0010](adr/0010-sidecar-group-commit-wal.md)），以及可选 `--features stats` / `--features tracing` 可观测接口；分层边界详见 [ADR 0008](adr/0008-layered-module-architecture-and-clean-crate-surface.md)。C++ FASTER 二进制检查点互通见 [ADR 0009](adr/0009-cpp-faster-binary-compatibility.md)。`StorageDevice`/Azure Blob 仍按 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 排除在支持范围外。
 
 ### 键、值和上下文
 
 - `Key: Eq + Send + Sync + 'static`：`hash()` 必需，`size()` 默认返回固定头。内置整数、`[u8; N]` 与 `SpanByteKey`。
 - `Value: Send + Sync + 'static`：需实现 `initialize_empty`。内置标量、原子、`[u8; N]` 与 `SpanByte` 系列。
+- `WalCodec`（安全可选 trait）：仅在使用 `FasterKv::open_with_wal`、`FasterKv::with_device_and_wal` 或 `F2Kv::open_with_wal` 时要求实现；全部内置标量、原子、`[u8; N]`、`SpanByteKey`、`SpanByte` 与 `AtomicSpanByte` 已自动实现，未启用 WAL 的自定义 `Key`/`Value` 无需实现。
 - Key/Value 按字节搬移且不 Drop，不得持有堆资源或引用。记录对齐为 `RECORD_ALIGN`（8..=64 字节），单记录不超一页。
 - 普通变长字节场景可直接使用 `BytesRead`/`BytesUpsert`/`BytesRmw`/`BytesDelete`，零 `unsafe`。
 - `KeyContext<K>` 提供 `key()`、`key_hash()`、`key_size()`、`key_equals()` 和 unsafe `write_key(dst)`。默认 deep copy 要求 key 引用后确有 key_size 字节；浅键必须覆盖 deep write、hash 和 equality。请求完成前，键、哈希和等值判断必须保持一致，包括重试和 Pending 副本。Pending 的 Clone 必须拥有全部请求数据。
@@ -72,7 +73,7 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 | 入口 | 行为 |
 | --- | --- |
 | `ColdIndex::open(root, ColdIndexConfig)` / `ColdStore::open(root, ColdStoreConfig)` | 独立打开可落盘冷索引或冷存储，通过配置结构体统一指定桶数、日志与 `DeviceOptions` |
-| `F2Kv::open(F2Config)` / `F2Kv::new(hot, cold)` | `open` 打开带持久化目录的 F2 实例（若根目录已有 `f2-checkpoints`，须先 `recover` 才允许开启会话）；`new` 组装非持久化实例（调用检查点/恢复接口返回 `InvalidArgument`） |
+| `F2Kv::open(F2Config)` / `F2Kv::open_with_wal(F2Config, WalConfig)` / `F2Kv::new(hot, cold)` | `open` 打开带持久化目录的 F2 实例（若根目录已有 `f2-checkpoints`，须先 `recover` 才允许开启会话）；`open_with_wal` 自动恢复最新联合检查点并重放未折叠 WAL 记录以保证 `RPO = 0`（提供 `wal_enabled()` 与 `wal_durable_lsn()`）；`new` 组装非持久化实例（调用检查点/恢复接口返回 `InvalidArgument`） |
 | `try_start_session()` / `continue_session(guid)` | 启动新 `F2Session`，或按已恢复 GUID 一次性续接并返回 `(F2Session, serial)` |
 | `F2Session::{read, upsert, rmw, delete, refresh, complete_pending}` | `read` 先热后冷（热墓碑直接返回 `NotFound`；启用 `hot_read_cache` 时冷命中以 `in_cold_hlog` 插入热读缓存）；`upsert` / `delete`（强制墓碑）写热层；`rmw` 热层未命中时读冷层并条件发布回热层 |
 | `hot_compaction_limit()` / `cold_compaction_limit()` | 返回各层可安全迁移/压缩的 `safe_head` 上界 |
@@ -141,7 +142,7 @@ mutable_fraction = 0.9
 pre_allocate = true
 ```
 
-`FasterKv::open(config)` 根据 `DeviceOptions`（`direct`、`segment_bits`、`io_threads`、`io_backend`、`max_pending_ios`）打开跨平台本地 `FileDevice`（Unix/Linux `O_DIRECT` 或 Windows IOCP `FILE_FLAG_NO_BUFFERING`）或 Linux `IoUringDevice`（`--features io_uring`），空路径选择 `NullDevice`；`new`、`with_device` 与 `with_read_cache` 保留显式设备选择。`StoreConfig` 与 `F2Config` 的 TOML 配置均支持上述设备字段（`io_backend` 可取 `"thread_pool"` 或 `"io_uring"`）。配置中的 `read_cache` 与 `auto_compaction` 自动应用；显式调用 `spawn_auto_compaction` 时由调用方持有并释放返回的句柄以停止后台线程。
+`FasterKv::open(config)` 根据 `DeviceOptions`（`direct`、`segment_bits`、`io_threads`、`io_backend`、`max_pending_ios`）打开跨平台本地 `FileDevice`（Unix/Linux `O_DIRECT` 或 Windows IOCP `FILE_FLAG_NO_BUFFERING`）或 Linux `IoUringDevice`（`--features io_uring`），空路径选择 `NullDevice`；`new`、`with_device` 与 `with_read_cache` 保留显式设备选择；`open_with_wal(config, wal_config)` 与 `with_device_and_wal(config, device, wal_config)` 开启旁路组提交 WAL 并自动恢复最新已提交检查点与 WAL 后像记录（支持 `wal_enabled()` 与 `wal_durable_lsn()`）。`StoreConfig` 与 `F2Config` 的 TOML 配置均支持上述设备字段（`io_backend` 可取 `"thread_pool"` 或 `"io_uring"`）。配置中的 `read_cache` 与 `auto_compaction` 自动应用；显式调用 `spawn_auto_compaction` 时由调用方持有并释放返回的句柄以停止后台线程。
 
 配置文件的内存尺寸为 MiB，页为 32 MiB；窗口必须为至少 128 MiB 的二次幂。`pre_allocate = false`（默认）启用惰性帧分配（M2-1 / PR #24），`pre_allocate = true` 在构造时预分配全部页帧。Rust 拒绝未知字段，区别于 C++ 的警告后忽略行为。配置解析用法依据 [toml 官方 API](https://docs.rs/toml/latest/toml/fn.from_str.html)。
 

@@ -146,7 +146,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             guid,
             serial,
             phase: Phase::Rest,
-            plain: store.read_cache.is_none() && store.maintenance.budget == 0,
+            plain: store.read_cache.is_none()
+                && store.maintenance.budget == 0
+                && store.active_wal().is_none(),
             version: state.version,
             checkpoint_serial: serial,
             next_id: 0,

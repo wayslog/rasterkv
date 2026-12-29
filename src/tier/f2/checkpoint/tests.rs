@@ -2864,3 +2864,132 @@ fn aborted_first_checkpoint_cleans_up_orphans_on_reopen_without_masking_corrupti
         assert!(damaged.try_start_session().is_none());
     }
 }
+
+#[test]
+fn f2_open_with_wal_durably_syncs_all_missing_ancestors() {
+    use crate::device::segment_cache::capture_synced_dirs;
+    use crate::log::LogConfig;
+    use crate::wal::WalConfig;
+
+    let root = std::env::temp_dir().join(format!("raster-f2-wal-ancestors-{}", Guid::new()));
+    fs::create_dir_all(&root).unwrap();
+    let root_canon = root.canonicalize().unwrap();
+    let small_log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+
+    // 1) Multi-level missing `F2Config::root` with nested relative child directories AND separate
+    //    `WalConfig::dir` must durably sync every missing ancestor + existing parent before open.
+    let f2_root = root.join("f1/f2/f2_store");
+    let f2_wal = root.join("fw1/fw2/wal");
+    let mut f2_cfg = F2Config::new(&f2_root);
+    f2_cfg.hot_dir = PathBuf::from("nested_hot/hot");
+    f2_cfg.cold_dir = PathBuf::from("nested_cold/cold");
+    f2_cfg.hot_index_buckets = 64;
+    f2_cfg.cold_index_buckets = 64;
+    f2_cfg.hot_log = small_log;
+    f2_cfg.cold_log = small_log;
+    f2_cfg.cold_index_log = small_log;
+    let (f2_res, synced_f2) = capture_synced_dirs(|| {
+        F2Kv::<u64, u64>::open_with_wal(
+            f2_cfg,
+            WalConfig {
+                dir: Some(f2_wal.clone()),
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            },
+        )
+    });
+    let (f2_store, _) = f2_res.unwrap();
+    for expected in [
+        root_canon.clone(),
+        root.join("f1").canonicalize().unwrap(),
+        root.join("f1/f2").canonicalize().unwrap(),
+        f2_root.canonicalize().unwrap(),
+        f2_root.join("nested_cold").canonicalize().unwrap(),
+        f2_root.join("nested_cold/cold").canonicalize().unwrap(),
+        f2_root
+            .join("nested_cold/cold/cold-index")
+            .canonicalize()
+            .unwrap(),
+        f2_root.join("nested_hot").canonicalize().unwrap(),
+        f2_root.join("nested_hot/hot").canonicalize().unwrap(),
+        root.join("fw1").canonicalize().unwrap(),
+        root.join("fw1/fw2").canonicalize().unwrap(),
+        f2_wal.canonicalize().unwrap(),
+    ] {
+        assert!(
+            synced_f2.contains(&expected),
+            "missing durable F2 sync for {}",
+            expected.display()
+        );
+    }
+    drop(f2_store);
+
+    // 2) Standalone C++ FASTER mode (`root == ""`) with default `wal_dir` under `hot_dir` and `cold_dir`.
+    let sh_hot = root.join("sh1/sh2/hot");
+    let sc_cold = root.join("sc1/sc2/cold");
+    let mut standalone_f2 = F2Config::new("");
+    standalone_f2.hot_dir = sh_hot.clone();
+    standalone_f2.cold_dir = sc_cold.clone();
+    standalone_f2.hot_index_buckets = 64;
+    standalone_f2.cold_index_buckets = 64;
+    standalone_f2.hot_log = small_log;
+    standalone_f2.cold_log = small_log;
+    standalone_f2.cold_index_log = small_log;
+    let (st_res, synced_st) = capture_synced_dirs(|| {
+        F2Kv::<u64, u64>::open_with_wal(
+            standalone_f2,
+            WalConfig {
+                dir: None,
+                segment_bytes: 64 * 1024,
+                pre_allocate: false,
+            },
+        )
+    });
+    let (st_store, _) = st_res.unwrap();
+    for expected in [
+        root_canon,
+        root.join("sh1").canonicalize().unwrap(),
+        root.join("sh1/sh2").canonicalize().unwrap(),
+        sh_hot.canonicalize().unwrap(),
+        sh_hot.join("wal").canonicalize().unwrap(),
+        root.join("sc1").canonicalize().unwrap(),
+        root.join("sc1/sc2").canonicalize().unwrap(),
+        sc_cold.canonicalize().unwrap(),
+        sc_cold.join("cold-index").canonicalize().unwrap(),
+    ] {
+        assert!(
+            synced_st.contains(&expected),
+            "missing standalone F2 sync for {}",
+            expected.display()
+        );
+    }
+    drop(st_store);
+
+    // 3) Memory-hot standalone mode (`root == ""` and `hot_dir == ""`) defaults `wal_dir` to `cold_dir/wal`.
+    let mc_cold = root.join("mc1/cold");
+    let mut mem_hot_standalone = F2Config::new("");
+    mem_hot_standalone.hot_dir = PathBuf::new();
+    mem_hot_standalone.cold_dir = mc_cold.clone();
+    mem_hot_standalone.hot_index_buckets = 64;
+    mem_hot_standalone.cold_index_buckets = 64;
+    mem_hot_standalone.hot_log = small_log;
+    mem_hot_standalone.cold_log = small_log;
+    mem_hot_standalone.cold_index_log = small_log;
+    let (mh_store, _) = F2Kv::<u64, u64>::open_with_wal(
+        mem_hot_standalone,
+        WalConfig {
+            dir: None,
+            segment_bytes: 64 * 1024,
+            pre_allocate: false,
+        },
+    )
+    .unwrap();
+    assert!(mc_cold.join("wal").is_dir());
+    drop(mh_store);
+
+    fs::remove_dir_all(&root).unwrap();
+}

@@ -531,53 +531,82 @@ pub(crate) fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SYNCED_DIRS_RECORDER: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Captures canonicalized directory paths durably synced by [`sync_dir`] on the
+/// current thread while executing `f`.
+#[cfg(test)]
+pub(crate) fn capture_synced_dirs<R>(f: impl FnOnce() -> R) -> (R, Vec<PathBuf>) {
+    SYNCED_DIRS_RECORDER.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let captured = SYNCED_DIRS_RECORDER.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    (out, captured)
+}
+
 /// Flushes directory metadata to disk on platforms that support opening and
 /// fsyncing directory handles.
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(path)?.sync_all()
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_SHARE_READ: u32 = 1;
-        const FILE_SHARE_WRITE: u32 = 2;
-        const FILE_SHARE_DELETE: u32 = 4;
-        const ERROR_INVALID_FUNCTION: i32 = 1;
-        const ERROR_NOT_SUPPORTED: i32 = 50;
-
-        let is_unsupported = |err: &io::Error| {
-            matches!(
-                err.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-            ) || matches!(
-                err.raw_os_error(),
-                Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
-            )
-        };
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(path)
+    let res = {
+        #[cfg(unix)]
         {
-            Ok(dir) => match dir.sync_all() {
-                Ok(()) => Ok(()),
-                Err(err) if is_unsupported(&err) => Ok(()),
-                Err(err) => Err(err),
-            },
-            Err(err) if is_unsupported(&err) && path.is_dir() => Ok(()),
-            Err(err) => Err(err),
+            File::open(path)?.sync_all()
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_WRITE: u32 = 2;
+            const FILE_SHARE_DELETE: u32 = 4;
+            const ERROR_INVALID_FUNCTION: i32 = 1;
+            const ERROR_NOT_SUPPORTED: i32 = 50;
+
+            let is_unsupported = |err: &io::Error| {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                ) || matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+                )
+            };
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(path)
+            {
+                Ok(dir) => match dir.sync_all() {
+                    Ok(()) => Ok(()),
+                    Err(err) if is_unsupported(&err) => Ok(()),
+                    Err(err) => Err(err),
+                },
+                Err(err) if is_unsupported(&err) && path.is_dir() => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Ok(())
+        }
+    };
+    #[cfg(test)]
+    if res.is_ok() {
+        SYNCED_DIRS_RECORDER.with(|slot| {
+            if let Some(list) = slot.borrow_mut().as_mut()
+                && let Ok(canon) = path.canonicalize()
+            {
+                list.push(canon);
+            }
+        });
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Ok(())
-    }
+    res
 }
 
 #[cfg(test)]

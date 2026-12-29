@@ -11,6 +11,11 @@
 //!   [`ColdStore`] backed by a disk-resident [`ColdIndex`], supporting
 //!   background hot/cold compaction and atomic two-generation quiescent or concurrent
 //!   non-blocking joint checkpoints (`f2-checkpoints`).
+//! - **Optional `RPO = 0` sidecar Group-Commit WAL** ([`WalConfig`], [`WalCodec`]):
+//!   [`FasterKv::open_with_wal`], [`FasterKv::with_device_and_wal`], and
+//!   [`F2Kv::open_with_wal`] coalesce concurrent writes into batch-`fdatasync`'d
+//!   CRC32C frames while keeping C++ FASTER checkpoint and HLog directories 100%
+//!   binary-compatible; custom types used without WAL need not implement [`WalCodec`].
 //! - **Safe built-in types & variable-length records**: scalar and `[u8; N]` keys/values
 //!   plus zero-`unsafe` inline variable-length [`SpanByteKey`], [`SpanByte`],
 //!   [`AtomicSpanByte`], and contexts ([`BytesRead`], [`BytesUpsert`],
@@ -55,7 +60,8 @@
 //! - [`store`] and [`scan`] cover sessions, checkpoints, compaction, and log iteration.
 //! - [`types`] defines key and value layouts, operation contexts, and options.
 //! - [`tier`] provides F2 and its cold store and index.
-//! - [`device`] provides storage backends. [`inspect`] checks checkpoints offline.
+//! - [`device`] provides storage backends. [`wal`] configures optional `RPO = 0`
+//!   group-commit write-ahead logging. [`inspect`] checks checkpoints offline.
 //!
 //! The crate root also re-exports individual items from these modules.
 //!
@@ -105,6 +111,7 @@ pub mod stats;
 pub mod store;
 pub mod tier;
 pub mod types;
+pub mod wal;
 
 pub use common::notify::{CompletePendingFuture, PendingSession};
 pub use index::IndexStats;
@@ -154,7 +161,8 @@ pub use {
         F2CompactionOptions, F2EpochDiagnostics, F2IndexDistribution, PausedF2Session,
     },
     types::{
-        Address, DeleteOptions, Guid, Key, ReadOptions, RecordInfo, RmwOptions, Value, faster_hash,
-        faster_hash_u64,
+        Address, DeleteOptions, Guid, Key, ReadOptions, RecordInfo, RmwOptions, Value, WalCodec,
+        faster_hash, faster_hash_u64,
     },
+    wal::{DEFAULT_WAL_SEGMENT_BYTES, MIN_WAL_SEGMENT_BYTES, WalConfig, WalRecoverySummary},
 };

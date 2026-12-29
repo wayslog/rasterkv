@@ -12,11 +12,10 @@ use super::cpr_gate::{Gate, LockGuard, OpMode};
 use super::maintenance::CompactionWork;
 use super::ops::Outcome;
 use super::session::Session;
-use super::session::pending::{DiskError, DiskRecord, PendingOp, Step};
+use super::session::pending::{DiskError, DiskRecord, PendingOp, PendingRun, Step};
 use super::state::Phase;
 use crate::common::epoch::SlotId;
 use crate::common::observe::{trace_info, trace_warn};
-use crate::common::reclaim::DiskPin;
 use crate::store::scan::LogScanner;
 use crate::types::address::Address;
 use crate::types::guid::Guid;
@@ -252,12 +251,11 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
     fn resume(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
+        run: PendingRun<'_>,
         disk: Option<DiskRecord>,
-        disk_pin: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
+        let mode = run.mode;
         let Some(mut disk) = disk else {
             self.batch.failure.set(Some(Status::IoError));
             return Step::Done;
@@ -300,9 +298,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         self.search_min = self.observed;
         self.retry(
             store,
-            slot,
-            mode,
-            disk_pin,
+            run,
             #[cfg(feature = "stats")]
             invalidations,
         )
@@ -311,11 +307,10 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
     fn retry(
         &mut self,
         store: &FasterKvCore<K, V>,
-        slot: &SlotId,
-        mode: OpMode,
-        _: Option<DiskPin<'_>>,
+        run: PendingRun<'_>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
+        let PendingRun { slot, mode, .. } = run;
         #[cfg(feature = "stats")]
         let outcome = store.conditional_insert_tracked(slot, &self.request(), mode, invalidations);
         #[cfg(not(feature = "stats"))]

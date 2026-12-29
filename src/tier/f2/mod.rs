@@ -245,6 +245,18 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.inner.hot.index_stats()
     }
 
+    /// Returns `true` if this two-tier store was opened with the Group-Commit WAL enabled.
+    #[inline]
+    pub fn wal_enabled(&self) -> bool {
+        self.inner.hot.wal_enabled()
+    }
+
+    /// Returns the highest durably `fdatasync`'d WAL LSN, or `None` when WAL is disabled.
+    #[inline]
+    pub fn wal_durable_lsn(&self) -> Option<u64> {
+        self.inner.hot.wal_durable_lsn()
+    }
+
     #[cfg(feature = "stats")]
     pub fn enable_stats_collection(&self) {
         self.inner.hot.enable_stats_collection();

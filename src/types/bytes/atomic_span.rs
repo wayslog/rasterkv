@@ -2,6 +2,7 @@
 
 use super::span::checked_inline_size;
 use crate::types::kv::{Value, ValueSlot};
+use crate::types::wal_codec::{InternalWalValOps, InternalWalVtable, WalCodec};
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
@@ -301,6 +302,70 @@ unsafe impl Value for AtomicSpanByte {
                 std::ptr::write_bytes(dst.cast::<u8>().add(Self::HEADER_SIZE), 0, capacity);
             }
         }
+    }
+}
+
+impl AtomicSpanByte {
+    #[inline]
+    unsafe fn encode_wal_raw(this: *const Self, out: &mut Vec<u8>) {
+        // SAFETY: caller supplies a complete, aligned `AtomicSpanByte` allocation.
+        let (cap, payload) = unsafe { ((*this).capacity, Self::snapshot_ptr(this)) };
+        out.extend_from_slice(&cap.to_le_bytes());
+        out.extend_from_slice(&payload);
+    }
+
+    #[inline]
+    fn wal_size(bytes: &[u8]) -> Option<u32> {
+        if bytes.len() < 4 {
+            return None;
+        }
+        let cap = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
+        if bytes.len() - 4 > cap {
+            return None;
+        }
+        Self::HEADER_SIZE
+            .checked_add(cap)
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
+    #[inline]
+    fn wal_write(bytes: &[u8], slot: ValueSlot<'_, Self>) {
+        let cap =
+            u32::from_le_bytes(bytes[..4].try_into().expect("validated 4B capacity")) as usize;
+        Self::write_into(&bytes[4..], cap, slot);
+    }
+}
+
+impl WalCodec for AtomicSpanByte {
+    #[inline]
+    fn encode_wal(&self, out: &mut Vec<u8>) {
+        assert_eq!(
+            self.capacity, 0,
+            "non-empty inline AtomicSpanByte must be encoded via record pointer"
+        );
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    #[inline]
+    fn decode_wal(bytes: &[u8]) -> Option<Self> {
+        (bytes == 0u32.to_le_bytes()).then(|| Self {
+            generation: AtomicU64::new(0),
+            capacity: 0,
+            length: AtomicU32::new(0),
+            _payload: [],
+        })
+    }
+
+    #[inline]
+    fn __internal_vtable() -> Option<InternalWalVtable<Self>> {
+        Some(InternalWalVtable {
+            encode_ptr: Self::encode_wal_raw,
+            key_ops: None,
+            val_ops: Some(InternalWalValOps {
+                inline_size: Self::wal_size,
+                write_value: Self::wal_write,
+            }),
+        })
     }
 }
 
