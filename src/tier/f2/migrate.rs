@@ -43,7 +43,7 @@ fn migrate_hot_record<K: Key, V: Value>(
     // SAFETY: `record` holds a complete, aligned, live scanned key.
     let hash = unsafe { K::hash_ptr(key_ptr) };
     let origin = record.address;
-    let head = session.with_hot(|hot| hot.rmw_head(hash));
+    let head = session.with_hot(|hot| hot.store().skip_read_cache(hot.raw_head(hash)));
     // SAFETY: `key_ptr` stays valid for the duration of `is_live`.
     if !unsafe { is_live(session.hot(), key_ptr, origin, head) }? {
         return Ok(());

@@ -856,7 +856,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 #[cfg(test)]
 mod tests {
     use super::cpr_gate::{EntryVersion, Gate, OpMode};
-    use super::ops::Outcome;
+    use super::ops::{Outcome, Promotion};
     use super::*;
     use crate::log::LogConfig;
     use crate::types::kv::{KeyContext, RmwContext, ValueSlot};
@@ -1001,7 +1001,7 @@ mod tests {
         let mut completions = |mode| {
             // SAFETY: `disk_value` stays live for both operations.
             unsafe {
-                [
+                (
                     store.inner.rmw_from_disk::<true, false, _>(
                         &slot,
                         &mut op,
@@ -1012,33 +1012,32 @@ mod tests {
                         #[cfg(feature = "stats")]
                         &mut 0,
                     ),
-                    store
-                        .inner
-                        .insert_rmw_if_head(
-                            &slot,
-                            &mut op,
-                            mode,
-                            observed,
-                            Some(&disk_value),
-                            #[cfg(feature = "stats")]
-                            &mut 0,
-                        )
-                        .0,
-                ]
+                    store.inner.try_promote_rmw(
+                        &slot,
+                        &mut op,
+                        mode,
+                        observed,
+                        Some(&disk_value),
+                        #[cfg(feature = "stats")]
+                        &mut 0,
+                    ),
+                )
             }
         };
         let (gate, guard) = store.inner.cpr_gate(prepare, hash, snapshot_version);
         assert_eq!(gate, Gate::Normal);
         assert_eq!(store.inner.mark_pending(prepare, hash, guard), Some(true));
-        for outcome in completions(new) {
-            assert!(matches!(outcome, Outcome::RetryLater { marked: false }));
-        }
+        assert!(matches!(
+            completions(new),
+            (Outcome::RetryLater { marked: false }, Promotion::RetryLater)
+        ));
         store.inner.locks().unwrap().unlock_old(hash);
         let (gate, guard) = store.inner.cpr_gate(new, hash, snapshot_version);
         assert_eq!(gate, Gate::ForceRcu);
-        for outcome in completions(prepare) {
-            assert!(matches!(outcome, Outcome::Shift));
-        }
+        assert!(matches!(
+            completions(prepare),
+            (Outcome::Shift, Promotion::Shift)
+        ));
         drop(guard);
         assert_eq!(
             store.inner.index.find(hash).unwrap().entry.address(),

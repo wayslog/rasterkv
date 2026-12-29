@@ -8,6 +8,11 @@
 
 pub(crate) mod admit;
 pub(crate) mod pending;
+mod reservation;
+pub(crate) use reservation::{
+    ColdSource, ColdValueRead, HotRmwReservation, Parked, PublishOutcome, ReservationMode,
+    RoutedRmwProbe,
+};
 mod state_machine;
 #[cfg(test)]
 mod tests;
@@ -107,6 +112,8 @@ pub(super) struct Entry<K, V> {
     pub(super) marked: bool,
     /// True while a device `read_async` callback is currently outstanding for this entry.
     pub(super) awaiting_io: bool,
+    /// A continuation outside this queue currently owns the hot reservation.
+    parked: bool,
     #[cfg(feature = "stats")]
     pub(super) tracked: Option<EntryStats>,
 }
@@ -126,6 +133,7 @@ pub struct Session<'a, K: Key, V: Value> {
     pub(super) next_id: u64,
     read_pattern: super::cold_blocks::ReadPattern,
     pub(super) pending: PendingEntries<Entry<K, V>>,
+    reservations: reservation::ReservationReaper<K, V>,
     pub(super) responses: Arc<Mutex<Vec<Response>>>,
     pub(super) ready_response: Option<Response>,
     /// Pending operations to re-run after the next refresh.
@@ -385,7 +393,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        self.rmw_configured::<true, false, C, _>(ctx, serial, C::on_complete)
+        self.rmw_configured::<true, C>(ctx, serial)
     }
 
     pub fn rmw_with_options<C>(&mut self, ctx: &mut C, serial: u64, options: RmwOptions) -> Status
@@ -393,22 +401,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
     {
         if options.create_if_not_exists {
-            self.rmw_configured::<true, false, C, _>(ctx, serial, C::on_complete)
+            self.rmw_configured::<true, C>(ctx, serial)
         } else {
-            self.rmw_configured::<false, false, C, _>(ctx, serial, C::on_complete)
+            self.rmw_configured::<false, C>(ctx, serial)
         }
     }
 
     #[inline(always)]
-    pub(crate) fn rmw_configured<const CREATE: bool, const ABORT: bool, C, F>(
-        &mut self,
-        ctx: &mut C,
-        serial: u64,
-        complete: F,
-    ) -> Status
+    fn rmw_configured<const CREATE: bool, C>(&mut self, ctx: &mut C, serial: u64) -> Status
     where
         C: RmwContext<K, V> + Clone + 'static,
-        F: FnMut(&mut C, Status) + 'static,
     {
         ctx.clear_write_status();
         #[cfg(feature = "stats")]
@@ -425,9 +427,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         // If this operation shifts to v+1, the previous serial is restored
         // while the session switches versions.
         let previous = std::mem::replace(&mut self.serial, serial);
-        let mut complete = complete;
         loop {
-            match self.store.internal_rmw::<CREATE, ABORT, C>(
+            match self.store.internal_rmw::<CREATE, false, C>(
                 self.slot(),
                 ctx,
                 self.mode(),
@@ -452,17 +453,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     return status;
                 }
                 Outcome::Shift => self.shift(previous, serial),
-                outcome => match self.suspend_rmw::<CREATE, ABORT, C, F>(
+                outcome => match self.suspend_rmw::<CREATE, C>(
                     outcome,
                     ctx,
-                    complete,
                     #[cfg(feature = "stats")]
                     collect,
                     #[cfg(feature = "stats")]
                     invalidations,
                 ) {
                     ControlFlow::Break(status) => return status,
-                    ControlFlow::Continue(returned) => complete = returned,
+                    ControlFlow::Continue(()) => continue,
                 },
             }
         }
@@ -470,26 +470,24 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     #[cold]
     #[inline(never)]
-    fn suspend_rmw<const CREATE: bool, const ABORT: bool, C, F>(
+    fn suspend_rmw<const CREATE: bool, C>(
         &mut self,
         outcome: Outcome,
         ctx: &C,
-        complete: F,
         #[cfg(feature = "stats")] collect: bool,
         #[cfg(feature = "stats")] invalidations: u32,
-    ) -> ControlFlow<Status, F>
+    ) -> ControlFlow<Status>
     where
         C: RmwContext<K, V> + Clone + 'static,
-        F: FnMut(&mut C, Status) + 'static,
     {
         if !outcome.pin_disk(self.store, self.disk_pin, self.mode(), ctx) {
-            return ControlFlow::Continue(complete);
+            return ControlFlow::Continue(());
         }
         let observed = outcome.observed_address();
         let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
-        let op = PendingRmw::<C, F, CREATE, ABORT> {
+        let op = PendingRmw::<C, CREATE, false> {
             ctx: ctx.clone(),
-            complete,
+            on_miss: None,
             observed,
         };
         ControlFlow::Break(self.suspend_tracked(
@@ -760,6 +758,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
         // Skip user continuations/callbacks when already unwinding so a panicking
         // callback cannot trigger a second panic (`SIGABRT`) or wedge `Drop`.
         if !std::thread::panicking() {
+            guard.0.reservations.closing = true;
             guard.0.complete_pending(true);
         }
     }

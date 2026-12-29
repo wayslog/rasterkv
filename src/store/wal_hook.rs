@@ -146,6 +146,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         self.wal.get().is_some_and(|w| w.engine.is_poisoned())
     }
 
+    pub(in crate::store) fn wait_wal_lsn_parked(&self, lsn: Option<u64>) -> Result<(), Status> {
+        if let Some(lsn) = lsn {
+            let wal = self.wal.get().expect("WAL must exist when waiting for LSN");
+            wal.engine.wait_durable(lsn).map_err(|_| Status::IoError)?;
+        }
+        Ok(())
+    }
+
     /// Waits for `lsn` to be batch-`fdatasync`'d while temporarily parking
     /// `slot_id`'s epoch protection so disk syncs never stall page eviction or
     /// buffer reclamation on other sessions.
@@ -298,18 +306,6 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                 committed_version,
                 cut_lsn,
             })?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn wait_wal_lsn_parked(&self, lsn: Option<u64>) -> Result<(), Status> {
-        if let Some(lsn) = lsn {
-            let wal = self
-                .inner
-                .wal
-                .get()
-                .expect("WAL must exist when waiting for LSN");
-            wal.engine.wait_durable(lsn).map_err(|_| Status::IoError)?;
         }
         Ok(())
     }
@@ -768,7 +764,7 @@ mod tests {
             Err(Status::IoError)
         );
         assert_eq!(
-            dev_store.wait_wal_lsn_parked(Some(lsn + 1)),
+            dev_store.inner.wait_wal_lsn_parked(Some(lsn + 1)),
             Err(Status::IoError)
         );
         assert_eq!(

@@ -180,10 +180,9 @@ fn advancing_begin_before_the_first_disk_pin_releases_each_prepare_lock() {
     assert!(locks.old_locked(hash));
     assert!(
         session
-            .suspend_rmw::<true, false, _, _>(
+            .suspend_rmw::<true, _>(
                 second,
                 &rmw,
-                BytesRmw::on_complete,
                 #[cfg(feature = "stats")]
                 false,
                 #[cfg(feature = "stats")]

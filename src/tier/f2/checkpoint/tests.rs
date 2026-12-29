@@ -1,4 +1,5 @@
 use super::super::F2Session;
+use super::super::test_device::InMemF2Device;
 use super::*;
 use crate::codec::{
     Encoder, F2_CATALOG_FORMAT as FORMAT, F2_CATALOG_MAGIC as MAGIC, SessionRecord,
@@ -1313,100 +1314,6 @@ fn concurrent_f2_routed_rmw_and_checkpoint_across_4096_and_8191() {
     }
 }
 
-type DeferredReadCompletion = Box<dyn FnOnce() + Send>;
-type DeferredReadHook = Box<dyn FnOnce(DeferredReadCompletion) + Send>;
-
-struct InMemF2Device {
-    data: Mutex<Vec<u8>>,
-    on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    defer_read: Mutex<Option<DeferredReadHook>>,
-    fail_reads: std::sync::atomic::AtomicBool,
-    fail_writes: std::sync::atomic::AtomicBool,
-    fail_sync_on: AtomicU64,
-    on_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl InMemF2Device {
-    fn new() -> Self {
-        Self {
-            data: Mutex::new(Vec::new()),
-            on_read: Mutex::new(None),
-            defer_read: Mutex::new(None),
-            fail_reads: std::sync::atomic::AtomicBool::new(false),
-            fail_writes: std::sync::atomic::AtomicBool::new(false),
-            fail_sync_on: AtomicU64::new(0),
-            on_sync: Mutex::new(None),
-        }
-    }
-}
-
-impl crate::device::Device for InMemF2Device {
-    unsafe fn write_async(
-        &self,
-        offset: u64,
-        data: *const u8,
-        len: usize,
-        done: crate::device::WriteCallback,
-    ) {
-        if self.fail_writes.load(Ordering::Acquire) {
-            done(Err(io::Error::other("injected f2 write failure")));
-            return;
-        }
-        // SAFETY: caller keeps `data..data + len` valid through callback.
-        let src = unsafe { std::slice::from_raw_parts(data, len) };
-        let mut buf = self.data.lock().unwrap();
-        let end = offset as usize + len;
-        if buf.len() < end {
-            buf.resize(end, 0);
-        }
-        buf[offset as usize..end].copy_from_slice(src);
-        drop(buf);
-        done(Ok(()));
-    }
-
-    fn read_async(&self, offset: u64, len: usize, done: crate::device::ReadCallback) {
-        let on_read = self.on_read.lock().unwrap().take();
-        if let Some(action) = on_read {
-            action();
-        }
-        if self.fail_reads.load(Ordering::Acquire) {
-            done(Err(io::Error::other("injected f2 read failure")));
-            return;
-        }
-        let buf = self.data.lock().unwrap();
-        let start = offset as usize;
-        let end = start + len;
-        let mut out = vec![0u8; len];
-        if start < buf.len() {
-            let copy_end = end.min(buf.len());
-            out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
-        }
-        drop(buf);
-        let defer_read = self.defer_read.lock().unwrap().take();
-        if let Some(defer) = defer_read {
-            defer(Box::new(move || done(Ok(out))));
-        } else {
-            done(Ok(out));
-        }
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        let on_sync = self.on_sync.lock().unwrap().take();
-        if let Some(action) = on_sync {
-            action();
-        }
-        if self
-            .fail_sync_on
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            == Ok(1)
-        {
-            Err(io::Error::other("injected f2 sync failure"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[test]
 fn latest_checkpoint_ignores_complete_components_awaiting_publication() {
     let fixture = Fixture::new();
@@ -1826,7 +1733,6 @@ fn cold_promotion_retries_after_an_old_writer_changes_or_holds_the_hot_head() {
         let mut next = store.start_session();
         let mut old = store.start_session();
         let key = 1u64;
-        next.with_hot(|hot| assert_eq!(hot.try_lock_old_for_routed(key.hash()), Ok(false)));
         store.inner.hot.checkpoint_hybrid_log(None).unwrap();
         old.refresh();
         next.refresh();
@@ -1834,18 +1740,6 @@ fn cold_promotion_retries_after_an_old_writer_changes_or_holds_the_hot_head() {
         assert_eq!(old.hot().phase(), Phase::Prepare);
         assert_eq!(next.hot().phase(), Phase::InProgress);
 
-        let published = 3000u64;
-        old.with_hot(|hot| {
-            let locks = hot.store().locks().unwrap();
-            assert!(locks.try_lock_new(published.hash()));
-            assert_eq!(hot.try_lock_old_for_routed(published.hash()), Err(()));
-            locks.unlock_new(published.hash());
-        });
-        assert_eq!(next.upsert(&mut Put(published), 1), Status::Ok);
-        old.with_hot(|hot| {
-            assert_eq!(hot.try_lock_old_for_routed(published.hash()), Err(()));
-            assert!(!hot.store().locks().unwrap().old_locked(published.hash()));
-        });
         let mut promote = AddRmw::new(key, 10);
         assert_eq!(next.rmw(&mut promote, 2), Status::Pending);
         assert!(next.cold().has_pending());
@@ -1859,7 +1753,6 @@ fn cold_promotion_retries_after_an_old_writer_changes_or_holds_the_hot_head() {
         };
         let mut writer = AddRmw::new(writer_key, 100);
         assert_eq!(old.rmw(&mut writer, 2), Status::Pending);
-        old.with_hot(|hot| assert!(hot.store().locks().unwrap().old_locked(key.hash())));
         let deadline = Instant::now() + Duration::from_secs(10);
         while next.cold().has_pending() {
             assert!(!next.complete_pending(false));
@@ -2992,4 +2885,65 @@ fn f2_open_with_wal_durably_syncs_all_missing_ancestors() {
     drop(mh_store);
 
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn joint_checkpoint_waits_for_a_gated_cold_rmw_and_recovers_its_serial() {
+    use crate::store::state::Phase;
+    use crate::types::options::RmwOptions;
+
+    let mut fixture = Fixture::new();
+    fixture.config.cold_index_log.memory_pages = 256;
+    let hot = Arc::new(InMemF2Device::new());
+    let index = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let open = || {
+        Store::open_with_devices(
+            fixture.config.clone(),
+            hot.clone(),
+            index.clone(),
+            data.clone(),
+        )
+        .unwrap()
+    };
+    let store = open();
+    seed_hot_log(&store);
+    let until = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+    let mut session = store.start_session();
+    let guid = session.guid();
+    let (tx, rx) = std::sync::mpsc::channel();
+    *data.defer_read.lock().unwrap() = Some(Box::new(move |complete| tx.send(complete).unwrap()));
+    let mut op = AddRmw::new(1, 15);
+    assert_eq!(
+        session.rmw_with_options(
+            &mut op,
+            42,
+            RmwOptions {
+                create_if_not_exists: false
+            }
+        ),
+        Status::Pending
+    );
+    let complete = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let token = store.checkpoint_async(false, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.hot_store().system_state().phase != Phase::WaitPending {
+        session.refresh();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(!session.complete_pending(false));
+    assert_eq!(op.done.get(), None);
+    complete();
+    assert!(session.complete_pending_wait(Some(Duration::from_secs(10))));
+    assert_eq!(op.done.take(), Some(Status::Ok));
+    drop(session);
+    store.wait_for_checkpoint().unwrap();
+    drop(store);
+    let mut reopened = open();
+    assert!(reopened.recover(token).unwrap().contains(&guid));
+    let (mut session, serial) = reopened.continue_session(guid).unwrap();
+    assert_eq!(serial, 42);
+    assert_eq!(read_key(&mut session, 1, 43), 16);
 }

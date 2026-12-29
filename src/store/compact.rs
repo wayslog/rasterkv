@@ -340,6 +340,9 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
             }
             Outcome::RetryLater { marked } => Step::RetryLater { marked },
             Outcome::Shift => Step::RetryLater { marked: false },
+            Outcome::ColdMiss { .. } => {
+                unreachable!("conditional inserts do not consult cold storage")
+            }
         }
     }
 }
