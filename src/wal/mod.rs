@@ -1,6 +1,10 @@
 //! Optional sidecar Group-Commit Write-Ahead Log (WAL) providing `RPO = 0`
 //! durability (batch `fdatasync` / `sync_data` before write acknowledgement)
 //! while preserving 100% C++ FASTER on-disk binary compatibility (`ADR-0009`).
+//!
+//! The durability guarantee covers crashes and power loss. Media corruption
+//! and external file loss can destroy acknowledged writes. In particular, a
+//! missing last segment can look like clean EOF in a contiguous WAL.
 
 mod engine;
 mod frame;
@@ -22,6 +26,35 @@ pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum allowed WAL segment size (`64 KiB`).
 pub const MIN_WAL_SEGMENT_BYTES: u64 = 64 * 1024;
 
+/// How to handle detectable WAL damage when opening a store.
+///
+/// Both modes reject I/O errors, unsupported formats, invalid checksummed
+/// records and unreadable checkpoint anchors. Neither can reconstruct a
+/// missing segment zero without a checkpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalRecoveryMode {
+    /// Repair torn frames and checksum failures in the final segment only.
+    #[default]
+    Strict,
+    /// Keep the contiguous prefix from the checkpoint cut (or LSN 1) and
+    /// discard the suffix at the first uncovered gap, even in a closed segment.
+    /// **This can permanently discard acknowledged writes.**
+    PointInTime,
+}
+
+/// What recovery did during this open. A clean restart after a repair
+/// returns [`Clean`](Self::Clean), even when it reads a recovery marker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalRecoveryOutcome {
+    /// The WAL required no repair.
+    #[default]
+    Clean,
+    /// Recovery removed damaged history and retained a contiguous WAL prefix.
+    Repaired,
+    /// Damage left only the verified checkpoint. The next write follows its cut.
+    CheckpointOnly,
+}
+
 /// Configuration for the sidecar Group-Commit Write-Ahead Log (WAL).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalConfig {
@@ -37,6 +70,8 @@ pub struct WalConfig {
     /// commits use `sync_data` (`fdatasync`) without updating file-size metadata
     /// on every batch (default `true`).
     pub pre_allocate: bool,
+    /// Policy for this open. Defaults to [`WalRecoveryMode::Strict`].
+    pub recovery_mode: WalRecoveryMode,
 }
 
 impl Default for WalConfig {
@@ -45,6 +80,7 @@ impl Default for WalConfig {
             dir: None,
             segment_bytes: DEFAULT_WAL_SEGMENT_BYTES,
             pre_allocate: true,
+            recovery_mode: WalRecoveryMode::Strict,
         }
     }
 }
@@ -74,6 +110,7 @@ impl WalConfig {
 
 /// Summary returned when opening or recovering a store with WAL enabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WalRecoverySummary {
     /// Restored index checkpoint token, if a prior committed checkpoint existed.
     pub checkpoint_index_token: Option<Guid>,
@@ -84,6 +121,12 @@ pub struct WalRecoverySummary {
     pub replayed_records: u64,
     /// Highest durable WAL LSN after recovery completes.
     pub durable_lsn: u64,
+    /// Whether this open repaired the WAL or fell back to the checkpoint.
+    pub outcome: WalRecoveryOutcome,
+    /// First expected LSN at the truncation point, when known. This is
+    /// `None` on a clean open or if only checkpoint-covered damage was
+    /// removed and all required later frames survived.
+    pub truncated_from_lsn: Option<u64>,
 }
 
 #[cfg(test)]

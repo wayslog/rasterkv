@@ -92,6 +92,20 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 运行 `cargo run --locked --example write_batch` 可验证保存点回退、同键折叠、显式刷盘和重开恢复。
 
+### WAL 恢复
+
+`FasterKv::open_with_wal`、`FasterKv::with_device_and_wal` 和 `F2Kv::open_with_wal` 共用 `WalConfig::recovery_mode`。默认的 `Strict` 可截去尾段中的半截帧或 CRC 失败帧及其后续内容，遇到内部损坏或缺失必需段时拒绝打开。显式选择 `PointInTime` 时，从已验证检查点的 `cut_lsn + 1`（无检查点时从第 0 段的 LSN 1）起保留连续完整的帧，在检查点未覆盖的第一个缺口停止。**这可能永久丢弃已确认的写入，建议事先备份 WAL 目录。**
+
+返回的 `WalRecoverySummary` 只描述本次打开。两种模式都报告 `outcome` 与 `truncated_from_lsn`。
+
+| `outcome` | 本次恢复结果 | `truncated_from_lsn` |
+| --- | --- | --- |
+| `Clean` | 无需修复，包括修复后立即重启 | `None` |
+| `Repaired` | 已丢弃损坏后缀，或仅清理了检查点覆盖的历史 | 截断处预期的首个 LSN，仅清理已覆盖历史时为 `None` |
+| `CheckpointOnly` | 仅恢复检查点，重放数为 0，下一次写入从 `cut_lsn + 1` 开始 | 首个可确定的截断 LSN，无法确定时为 `None` |
+
+已同步写入的崩溃和断电持久性保证不涵盖介质损坏或外部文件丢失。清单 v1 无法总是识别整个尾段的丢失。两种模式均拒绝损坏的检查点锚点、I/O 错误、不支持的格式、校验通过但内容非法的帧和载荷解码失败。详见 [ADR 0010](adr/0010-sidecar-group-commit-wal.md)。
+
 ### F2 热冷分层接口
 
 `F2Kv<K, V>` 组合热层 `FasterKv` 与冷层 `ColdStore`（`ColdIndex` + 冷数据日志），通过 `F2Config` / `DeviceOptions` 支持 buffered `FileDevice`、Linux `O_DIRECT`、Windows 原生 IOCP（`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`）或 Linux `IoBackend::IoUring`（`--features io_uring`），且 `f2.hot.filepath = ""` 支持内存热层：

@@ -2792,6 +2792,7 @@ fn f2_open_with_wal_durably_syncs_all_missing_ancestors() {
                 dir: Some(f2_wal.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             },
         )
     });
@@ -2836,9 +2837,9 @@ fn f2_open_with_wal_durably_syncs_all_missing_ancestors() {
         F2Kv::<u64, u64>::open_with_wal(
             standalone_f2,
             WalConfig {
-                dir: None,
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             },
         )
     });
@@ -2875,9 +2876,9 @@ fn f2_open_with_wal_durably_syncs_all_missing_ancestors() {
     let (mh_store, _) = F2Kv::<u64, u64>::open_with_wal(
         mem_hot_standalone,
         WalConfig {
-            dir: None,
             segment_bytes: 64 * 1024,
             pre_allocate: false,
+            ..WalConfig::default()
         },
     )
     .unwrap();

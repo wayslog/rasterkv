@@ -66,6 +66,25 @@ Use `Session::write` or `F2Session::write` to submit a `WriteBatch` with one ser
 
 The [write batch example](examples/write_batch.rs) shows save points, same-key updates, `WalWriteMode::Buffered`, explicit `sync_wal()`, and recovery. A pending submission owns its input, so you can immediately reuse the builder with `clear()`. Drive completion on the submitting session and check the final `BatchHandle::status()`.
 
+## Recovering a damaged WAL
+
+`FasterKv::open_with_wal`, `FasterKv::with_device_and_wal`, and `F2Kv::open_with_wal` default to `Strict`. They can truncate a torn or checksum-failing frame and everything after it in the final segment. Interior damage or a missing required segment stops the open.
+
+To salvage the longest contiguous prefix after a verified checkpoint (or from LSN 1), back up the WAL directory first and pass this configuration for one open. **Point-in-time recovery can permanently discard acknowledged writes.** It stops at the first gap the checkpoint cannot cover and never splits a write batch.
+
+```rust
+use rasterkv::{WalConfig, WalRecoveryMode};
+
+let wal = WalConfig {
+    recovery_mode: WalRecoveryMode::PointInTime,
+    ..WalConfig::default()
+};
+```
+
+Inspect `WalRecoverySummary::outcome` before returning the store to service. `Repaired` means recovery removed damaged history. `CheckpointOnly` means only the verified checkpoint survived. `truncated_from_lsn` identifies the first expected LSN at the break when known. A subsequent healthy open reports `Clean`.
+
+The crash and power-loss guarantee for synchronized writes excludes media corruption and external file loss. A whole missing final segment can look like clean EOF. See [WAL recovery rules](docs/adr/0010-sidecar-group-commit-wal.md) for the detection limits and checkpoint requirements.
+
 ## Custom operation contexts
 
 The smallest operation context implements `KeyContext` plus the operation traits it needs.

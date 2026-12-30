@@ -14,7 +14,7 @@ const LOG: LogConfig = LogConfig {
     mutable_fraction: 0.5,
 };
 
-fn wal() -> WalConfig {
+pub(super) fn wal() -> WalConfig {
     WalConfig {
         segment_bytes: 64 * 1024,
         pre_allocate: false,
@@ -22,7 +22,7 @@ fn wal() -> WalConfig {
     }
 }
 
-fn single(path: &Path) -> StoreConfig {
+pub(super) fn single(path: &Path) -> StoreConfig {
     StoreConfig {
         filepath: Some(path.to_owned()),
         index_buckets: 64,
@@ -31,7 +31,7 @@ fn single(path: &Path) -> StoreConfig {
     }
 }
 
-fn joint(path: &Path) -> F2Config {
+pub(super) fn joint(path: &Path) -> F2Config {
     F2Config {
         hot_index_buckets: 64,
         cold_index_buckets: 64,
