@@ -300,7 +300,7 @@ impl LightEpoch {
     }
 
     /// Returns the raw slot index for a reserved slot so same-thread unwind
-    /// guards (such as F2's `OldLockGuard`) can temporarily re-enter epoch
+    /// guards (such as an inline hot reservation) can temporarily re-enter epoch
     /// protection if the session is currently parked.
     #[inline]
     pub(crate) fn slot_index(&self, id: &SlotId) -> usize {

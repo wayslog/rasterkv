@@ -15,8 +15,6 @@ use crate::types::kv::{
 };
 use crate::types::options::DeleteOptions;
 use crate::types::record::AlignedUninitBlock;
-use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Waker;
 use std::time::Duration;
@@ -77,7 +75,6 @@ pub struct F2Session<'a, K: Key, V: Value> {
     pub(super) guid: Guid,
     pub(super) user: bool,
     pub(super) buckets: crate::index::BucketHint,
-    pub(super) rmw_buffer: Option<Rc<Cell<Vec<AlignedUninitBlock>>>>,
     pub(super) hot: Option<Session<'a, K, V>>,
     pub(super) cold: Option<ColdStoreSession<'a, K, V>>,
     pub(super) hot_cut: &'a RwLock<()>,

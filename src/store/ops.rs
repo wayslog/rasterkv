@@ -22,6 +22,7 @@ enum Attempt {
     Retry,
     /// Read from the device: address, observed entry, old lock marked.
     Disk(Address, Address, bool),
+    ColdMiss(Address, bool),
     /// Retry after refresh; the flag says whether the old lock is marked.
     RetryLater(bool),
     /// CPR shift detected: the session must move to v+1 and retry.
@@ -33,9 +34,22 @@ enum PublishSlot {
     CasRetry,
 }
 
+/// Promotion never issues disk I/O. A conflicting head requires a hot probe.
+pub(super) enum Promotion {
+    Done(Status, Option<u64>),
+    HeadChanged,
+    Shift,
+    RetryLater,
+}
+
 /// Result of an operation that may need a record read from the device.
 pub(crate) enum Outcome {
     Done(Status),
+    /// No matching hot record. A tombstone is resolved in the hot store.
+    ColdMiss {
+        head: Address,
+        marked: bool,
+    },
     /// Read the record at `address`; `observed` is the index entry seen.
     Disk {
         address: Address,
@@ -425,7 +439,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Attempt::Retry => {}
                 Attempt::Shift => return Outcome::Shift,
                 Attempt::RetryLater(marked) => return Outcome::RetryLater { marked },
-                Attempt::Disk(..) => unreachable!("blind upserts never read the device"),
+                Attempt::Disk(..) | Attempt::ColdMiss(..) => unreachable!("blind upsert"),
             }
         }
     }
@@ -640,7 +654,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[inline(always)]
-    pub(super) fn internal_rmw<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+    pub(super) fn internal_rmw<const CREATE: bool, const ROUTED: bool, C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -648,7 +662,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.plain {
-            self.rmw_loop::<true, false, false, CREATE, ABORT, C>(
+            self.rmw_loop::<true, false, false, CREATE, ROUTED, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -657,7 +671,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } else {
-            self.rmw_general::<CREATE, ABORT, C>(
+            self.rmw_general::<CREATE, ROUTED, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -670,7 +684,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     pub(super) fn internal_rmw_pending<
         const CREATE: bool,
-        const ABORT: bool,
+        const ROUTED: bool,
         C: RmwContext<K, V>,
     >(
         &self,
@@ -680,7 +694,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         pending_marked: &mut bool,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        self.rmw_general::<CREATE, ABORT, C>(
+        self.rmw_general::<CREATE, ROUTED, C>(
             slot_id,
             ctx,
             mode,
@@ -692,7 +706,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// RMWs outside the plain fast path, kept out of line.
     #[inline(never)]
-    fn rmw_general<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+    fn rmw_general<const CREATE: bool, const ROUTED: bool, C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -701,7 +715,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.phase == Phase::Rest {
-            self.rmw_loop::<true, true, true, CREATE, ABORT, C>(
+            self.rmw_loop::<true, true, true, CREATE, ROUTED, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -710,7 +724,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } else {
-            self.rmw_loop::<false, true, true, CREATE, ABORT, C>(
+            self.rmw_loop::<false, true, true, CREATE, ROUTED, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -727,7 +741,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         const RC: bool,
         const WAL: bool,
         const CREATE: bool,
-        const ABORT: bool,
+        const ROUTED: bool,
         C: RmwContext<K, V>,
     >(
         &self,
@@ -742,7 +756,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if WAL && self.has_poisoned_wal() {
                 return Outcome::Done(Status::IoError);
             }
-            match self.rmw_attempt::<REST, RC, WAL, CREATE, ABORT, C>(
+            match self.rmw_attempt::<REST, RC, WAL, CREATE, ROUTED, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -759,6 +773,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         pending_marked,
                     ));
                 }
+                Attempt::ColdMiss(head, marked) => return Outcome::ColdMiss { head, marked },
                 Attempt::Disk(address, observed, marked) => {
                     return Outcome::Disk {
                         address,
@@ -782,7 +797,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn rmw_from_disk<
         const CREATE: bool,
-        const ABORT: bool,
+        const ROUTED: bool,
         C: RmwContext<K, V>,
     >(
         &self,
@@ -800,7 +815,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let hash = ctx.key_hash();
         let slot = self.index.find_or_create(hash);
         if self.skip_and_invalidate(slot.entry.address(), ctx) != observed {
-            return self.rmw_general::<CREATE, ABORT, C>(
+            return self.rmw_general::<CREATE, ROUTED, C>(
                 slot_id,
                 ctx,
                 mode,
@@ -830,12 +845,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let value = source
             .filter(|(_, tombstone)| !tombstone)
             .map(|(value, _)| value);
+        if ROUTED && source.is_none() {
+            return match self.mark_pending(mode, hash, _guard) {
+                Some(marked) => Outcome::ColdMiss {
+                    head: observed,
+                    marked,
+                },
+                None => Outcome::Shift,
+            };
+        }
         if !CREATE && value.is_none() {
-            return Outcome::Done(if ABORT && source.is_some() {
-                Status::Aborted
-            } else {
-                Status::NotFound
-            });
+            return Outcome::Done(Status::NotFound);
         }
         // SAFETY: caller guarantees `value` stays live and valid during this call.
         match unsafe {
@@ -862,14 +882,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     None => Outcome::Done(Status::Ok),
                 }
             }
-            Ok(PublishSlot::CasRetry) => self.rmw_general::<CREATE, ABORT, C>(
-                slot_id,
-                ctx,
-                mode,
-                pending_marked,
-                #[cfg(feature = "stats")]
-                invalidations,
-            ),
+            Ok(PublishSlot::CasRetry) => {
+                drop(_guard);
+                self.rmw_general::<CREATE, ROUTED, C>(
+                    slot_id,
+                    ctx,
+                    mode,
+                    pending_marked,
+                    #[cfg(feature = "stats")]
+                    invalidations,
+                )
+            }
             Err(status) => Outcome::Done(status),
         }
     }
@@ -880,7 +903,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// # Safety
     /// Any supplied `*const V` must be properly aligned and point to a complete,
     /// initialized `V` that stays live for the duration of this call.
-    pub(super) unsafe fn insert_rmw_if_head<C: RmwContext<K, V>>(
+    pub(super) unsafe fn try_promote_rmw<C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -888,14 +911,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         expected: Address,
         source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> (Outcome, Option<u64>) {
+    ) -> Promotion {
         if self.has_poisoned_wal() {
-            return (Outcome::Done(Status::IoError), None);
+            return Promotion::Done(Status::IoError, None);
         }
         let hash = ctx.key_hash();
         let slot = self.index.find_or_create(hash);
         if self.skip_read_cache(slot.entry.address()) != expected {
-            return (Outcome::Done(Status::Aborted), None);
+            return Promotion::HeadChanged;
         }
         let (gate, _guard) = if mode.phase == Phase::Rest {
             (Gate::Normal, LockGuard::none())
@@ -905,15 +928,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         match gate {
             Gate::Normal | Gate::ForceRcu => {}
-            Gate::Shift => return (Outcome::Shift, None),
-            Gate::RetryLater => {
-                return (
-                    Outcome::RetryLater {
-                        marked: mode.holds_old,
-                    },
-                    None,
-                );
-            }
+            Gate::Shift => return Promotion::Shift,
+            Gate::RetryLater => return Promotion::RetryLater,
         }
         self.skip_and_invalidate(slot.entry.address(), ctx);
         // SAFETY: caller guarantees `source` stays live and valid during this call.
@@ -929,9 +945,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 invalidations,
             )
         } {
-            Ok(PublishSlot::Published { wal_lsn }) => (Outcome::Done(Status::Ok), wal_lsn),
-            Ok(PublishSlot::CasRetry) => (Outcome::Done(Status::Aborted), None),
-            Err(status) => (Outcome::Done(status), None),
+            Ok(PublishSlot::Published { wal_lsn }) => Promotion::Done(Status::Ok, wal_lsn),
+            Ok(PublishSlot::CasRetry) => Promotion::HeadChanged,
+            Err(status) => Promotion::Done(status, None),
         }
     }
 
@@ -1033,7 +1049,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         const RC: bool,
         const WAL: bool,
         const CREATE: bool,
-        const ABORT: bool,
+        const ROUTED: bool,
         C: RmwContext<K, V>,
     >(
         &self,
@@ -1043,7 +1059,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         hash: u64,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Attempt {
-        let slot = self.index.find_or_create(hash);
+        let slot = if ROUTED {
+            // A cold miss with creation disabled must not allocate a hot slot.
+            let Some(slot) = self.index.find(hash) else {
+                let guard = if mode.phase == Phase::Prepare {
+                    let (gate, guard) =
+                        self.cpr_gate(mode, hash, super::cpr_gate::EntryVersion::Prior);
+                    if gate == Gate::Shift {
+                        return Attempt::Shift;
+                    }
+                    guard
+                } else {
+                    LockGuard::none()
+                };
+                return self.cold_miss(mode, hash, guard, Address::INVALID);
+            };
+            slot
+        } else {
+            self.index.find_or_create(hash)
+        };
         #[cfg(not(target_arch = "aarch64"))]
         self.hlog.prefetch_for_write(slot.entry.address());
         let head = self.hlog.head.load();
@@ -1117,7 +1151,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 };
             }
         }
-        self.rmw_append::<WAL, CREATE, ABORT, C>(
+        if ROUTED && address < head {
+            return self.cold_miss(mode, hash, guard, entry);
+        }
+        self.rmw_append::<WAL, CREATE, C>(
             slot_id,
             ctx,
             slot,
@@ -1130,12 +1167,19 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         )
     }
 
+    fn cold_miss(&self, mode: OpMode, hash: u64, guard: LockGuard<'_>, head: Address) -> Attempt {
+        match self.mark_pending(mode, hash, guard) {
+            Some(marked) => Attempt::ColdMiss(head, marked),
+            None => Attempt::Shift,
+        }
+    }
+
     /// Keeps allocation and copying out of the in-place update's hot path.
     /// The caller retains its CPR guard until this attempt returns.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn rmw_append<const WAL: bool, const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+    fn rmw_append<const WAL: bool, const CREATE: bool, C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
@@ -1149,11 +1193,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let record = (address >= head).then(|| self.record(address));
         let source = record.as_ref().filter(|record| !record.info().tombstone());
         if !CREATE && source.is_none() {
-            return Attempt::Done(if ABORT && record.is_some() {
-                Status::Aborted
-            } else {
-                Status::NotFound
-            });
+            return Attempt::Done(Status::NotFound);
         }
         let value_size = source.map_or_else(
             || ctx.initial_value_size(),

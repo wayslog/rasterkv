@@ -45,7 +45,11 @@ impl<K: Key, V: Value> Session<'_, K, V> {
     /// last `v`-era serial into `self.checkpoint_serial` rather than the
     /// shifted `v + 1` operation's serial.
     #[cold]
-    pub(crate) fn shift_preserving_newer_serial(&mut self, previous: u64, op_serial: u64) {
+    pub(in crate::store) fn shift_preserving_newer_serial(
+        &mut self,
+        previous: u64,
+        op_serial: u64,
+    ) {
         if self.serial == op_serial {
             self.shift(previous, op_serial);
         } else {
@@ -66,6 +70,7 @@ impl<K: Key, V: Value> Session<'_, K, V> {
         #[cfg(feature = "stats")]
         let _timer = self.store.stats.time_refresh();
         self.store.epoch.protect_and_drain(self.slot());
+        self.reap_reservations();
         if self.phase != Phase::Rest || self.store.state.load().phase != Phase::Rest {
             self.handle_special_phases();
         }

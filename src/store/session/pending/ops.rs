@@ -209,9 +209,14 @@ impl<
     }
 }
 
-pub(in crate::store::session) struct PendingRmw<C, F, const CREATE: bool, const ABORT: bool> {
+pub(in crate::store::session) struct PendingRmw<
+    C,
+    const CREATE: bool,
+    const ROUTED: bool,
+    F = fn(&mut C, Address),
+> {
     pub ctx: C,
-    pub complete: F,
+    pub on_miss: Option<F>,
     pub observed: Address,
 }
 
@@ -219,10 +224,10 @@ impl<
     K: Key,
     V: Value,
     C: RmwContext<K, V>,
-    F: FnMut(&mut C, Status),
+    F: FnOnce(&mut C, Address),
     const CREATE: bool,
-    const ABORT: bool,
-> PendingOp<K, V> for PendingRmw<C, F, CREATE, ABORT>
+    const ROUTED: bool,
+> PendingOp<K, V> for PendingRmw<C, CREATE, ROUTED, F>
 {
     fn hash(&self) -> u64 {
         self.ctx.key_hash()
@@ -246,7 +251,7 @@ impl<
             Lookup::Found(value, tombstone) => {
                 // SAFETY: The disk buffer stays live through the append.
                 unsafe {
-                    store.rmw_from_disk::<CREATE, ABORT, C>(
+                    store.rmw_from_disk::<CREATE, ROUTED, C>(
                         slot,
                         &mut self.ctx,
                         mode,
@@ -261,7 +266,7 @@ impl<
             Lookup::Missing => {
                 // SAFETY: `None` carries no pointer.
                 unsafe {
-                    store.rmw_from_disk::<CREATE, ABORT, C>(
+                    store.rmw_from_disk::<CREATE, ROUTED, C>(
                         slot,
                         &mut self.ctx,
                         mode,
@@ -318,7 +323,7 @@ impl<
             marked,
         } = run;
         loop {
-            let outcome = store.internal_rmw_pending::<CREATE, ABORT, C>(
+            let outcome = store.internal_rmw_pending::<CREATE, ROUTED, C>(
                 slot,
                 &mut self.ctx,
                 mode,
@@ -334,8 +339,8 @@ impl<
     }
 }
 
-impl<C, F: FnMut(&mut C, Status), const CREATE: bool, const ABORT: bool>
-    PendingRmw<C, F, CREATE, ABORT>
+impl<C, F: FnOnce(&mut C, Address), const CREATE: bool, const ROUTED: bool>
+    PendingRmw<C, CREATE, ROUTED, F>
 {
     fn step<K: Key, V: Value>(&mut self, outcome: Outcome) -> Step
     where
@@ -344,212 +349,11 @@ impl<C, F: FnMut(&mut C, Status), const CREATE: bool, const ABORT: bool>
         if let Outcome::Disk { observed, .. } = outcome {
             self.observed = observed;
         }
-        Step::from_outcome::<K, V>(outcome, |status| (self.complete)(&mut self.ctx, status))
-    }
-}
-
-/// Hot-tier pending RMW for F2 routed operations (`CREATE = false, ABORT = true`).
-///
-/// When the hot lookup finishes with `NotFound` or `Aborted`, this hands off to
-/// `on_fallback` and returns `Step::Park` so the entry's version and any held
-/// old-side checkpoint lock stay alive in `hot.pending` across the cold-read handoff.
-pub(in crate::store::session) struct PendingRoutedHotRmw<C, F> {
-    pub id: u64,
-    pub ctx: C,
-    pub on_fallback: F,
-    pub observed: Address,
-    pub begin: Address,
-    pub head: Address,
-}
-
-impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut C, Status)>
-    PendingOp<K, V> for PendingRoutedHotRmw<C, F>
-{
-    fn hash(&self) -> u64 {
-        self.ctx.key_hash()
-    }
-
-    fn resume(
-        &mut self,
-        store: &FasterKvCore<K, V>,
-        run: PendingRun<'_>,
-        mut disk: Option<DiskRecord>,
-        #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> Step {
-        let PendingRun {
-            slot,
-            mode,
-            disk_pin,
-            marked,
-        } = run;
-        let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
-        let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
-            Lookup::Found(value, tombstone) => {
-                // SAFETY: The disk buffer stays live through the append.
-                unsafe {
-                    store.rmw_from_disk::<false, true, C>(
-                        slot,
-                        &mut self.ctx,
-                        mode,
-                        self.observed,
-                        Some((value, tombstone)),
-                        Some(marked),
-                        #[cfg(feature = "stats")]
-                        invalidations,
-                    )
-                }
-            }
-            Lookup::Missing => {
-                // SAFETY: `None` carries no pointer.
-                unsafe {
-                    store.rmw_from_disk::<false, true, C>(
-                        slot,
-                        &mut self.ctx,
-                        mode,
-                        self.observed,
-                        None,
-                        Some(marked),
-                        #[cfg(feature = "stats")]
-                        invalidations,
-                    )
-                }
-            }
-            Lookup::Previous(address) => {
-                return Step::Read {
-                    address,
-                    len: Layout::<K, V>::min_io_size(),
-                    marked: mode.holds_old,
-                };
-            }
-            Lookup::NeedMore(len) => {
-                return Step::Read {
-                    address,
-                    len,
-                    marked: mode.holds_old,
-                };
-            }
-            Lookup::Failed(status) => Outcome::Done(status),
-        };
-        if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
-            return self.retry(
-                store,
-                PendingRun {
-                    slot,
-                    mode,
-                    disk_pin,
-                    marked,
-                },
-                #[cfg(feature = "stats")]
-                invalidations,
-            );
+        if let Outcome::ColdMiss { head, marked } = outcome {
+            self.on_miss.take().expect("cross-tier RMW")(&mut self.ctx, head);
+            return Step::Park { marked };
         }
-        self.step(mode, outcome)
-    }
-
-    fn retry(
-        &mut self,
-        store: &FasterKvCore<K, V>,
-        run: PendingRun<'_>,
-        #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> Step {
-        let PendingRun {
-            slot,
-            mode,
-            disk_pin,
-            marked,
-        } = run;
-        loop {
-            let hash = self.ctx.key_hash();
-            self.begin = store.hlog.begin.load();
-            self.head = store.index.find(hash).map_or(Address::INVALID, |s| {
-                store.skip_read_cache(s.entry.address())
-            });
-            let outcome = store.internal_rmw_pending::<false, true, C>(
-                slot,
-                &mut self.ctx,
-                mode,
-                marked,
-                #[cfg(feature = "stats")]
-                invalidations,
-            );
-            if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
-                continue;
-            }
-            return self.step(mode, outcome);
-        }
-    }
-}
-
-impl<C, F: FnMut(u64, Address, Address, &mut C, Status)> PendingRoutedHotRmw<C, F> {
-    fn step<K: Key, V: Value>(&mut self, mode: OpMode, outcome: Outcome) -> Step
-    where
-        C: RmwContext<K, V>,
-    {
-        match outcome {
-            Outcome::Done(status @ (Status::NotFound | Status::Aborted)) => {
-                (self.on_fallback)(self.id, self.begin, self.head, &mut self.ctx, status);
-                Step::Park {
-                    marked: mode.holds_old,
-                }
-            }
-            Outcome::Done(status) => {
-                self.ctx.on_complete(status);
-                Step::Done
-            }
-            Outcome::Disk {
-                address,
-                observed,
-                marked,
-            } => {
-                self.observed = observed;
-                Step::Read {
-                    address,
-                    len: Layout::<K, V>::min_io_size(),
-                    marked,
-                }
-            }
-            Outcome::RetryLater { marked } => Step::RetryLater { marked },
-            Outcome::Shift => Step::RetryLater {
-                marked: mode.holds_old,
-            },
-        }
-    }
-}
-
-/// Placeholder entry kept in `Session::pending` while an external tier
-/// (F2 cold read or routed publish retry) finishes.
-pub(in crate::store::session) struct PendingExternal {
-    pub hash: u64,
-    pub on_retry: Option<Box<dyn FnMut()>>,
-}
-
-impl<K: Key, V: Value> PendingOp<K, V> for PendingExternal {
-    fn hash(&self) -> u64 {
-        self.hash
-    }
-
-    fn resume(
-        &mut self,
-        _: &FasterKvCore<K, V>,
-        _: PendingRun<'_>,
-        _: Option<DiskRecord>,
-        #[cfg(feature = "stats")] _: &mut u32,
-    ) -> Step {
-        unreachable!("external pending ops do not issue hot disk reads")
-    }
-
-    fn retry(
-        &mut self,
-        _: &FasterKvCore<K, V>,
-        run: PendingRun<'_>,
-        #[cfg(feature = "stats")] _: &mut u32,
-    ) -> Step {
-        if let Some(callback) = self.on_retry.as_mut() {
-            callback();
-        }
-        Step::Park {
-            marked: run.mode.holds_old,
-        }
+        Step::from_outcome::<K, V>(outcome, |status| self.ctx.on_complete(status))
     }
 }
 

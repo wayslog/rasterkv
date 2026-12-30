@@ -154,6 +154,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             next_id: 0,
             read_pattern: Default::default(),
             pending: PendingEntries::new(),
+            reservations: Default::default(),
             responses: Arc::default(),
             ready_response: None,
             retry: Vec::new(),

@@ -2204,6 +2204,22 @@ fn single_store_disk_pending_rmw_and_f2_cross_tier_routed_rmw_with_wal() {
         // while `checkpoint_async` is active), then crash without committing a second checkpoint!
         {
             let mut s = f2.start_session();
+            let no_create = rasterkv::RmwOptions {
+                create_if_not_exists: false,
+            };
+            let before = (f2.hot_store().tail_address(), f2.wal_durable_lsn());
+            let mut absent = BytesRmw::<SpanByte>::new(b"missing", b"unused", |_| unreachable!());
+            let status = s.rmw_with_options(&mut absent, 49, no_create);
+            if status == Status::Pending {
+                assert!(s.complete_pending(true));
+                assert_eq!(absent.status(), Some(Status::NotFound));
+            } else {
+                assert_eq!(status, Status::NotFound);
+            }
+            assert_eq!(
+                (f2.hot_store().tail_address(), f2.wal_durable_lsn()),
+                before
+            );
             for idx in [0u32, 1, 2] {
                 let key = format!("ck-{idx:03}");
                 let mut rctx = BytesRmw::<SpanByte>::new(key.into_bytes(), b"unused", |old| {
@@ -2211,7 +2227,7 @@ fn single_store_disk_pending_rmw_and_f2_cross_tier_routed_rmw_with_wal() {
                     out.extend_from_slice(b"|promoted");
                     out
                 });
-                let st = s.rmw(&mut rctx, 50 + idx as u64);
+                let st = s.rmw_with_options(&mut rctx, 50 + idx as u64, no_create);
                 if st == Status::Pending {
                     s.complete_pending(true);
                     assert_eq!(rctx.status(), Some(Status::Ok));

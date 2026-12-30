@@ -4,9 +4,7 @@
 //! Pending operations run only on the owning session thread.
 mod ops;
 
-pub(super) use ops::{
-    PendingDelete, PendingExternal, PendingRead, PendingRmw, PendingRoutedHotRmw, PendingUpsert,
-};
+pub(super) use ops::{PendingDelete, PendingRead, PendingRmw, PendingUpsert};
 pub(crate) use ops::{PendingOp, PendingRun};
 
 #[cfg(feature = "stats")]
@@ -172,7 +170,9 @@ impl Step {
                 marked,
             },
             Outcome::RetryLater { marked } => Step::RetryLater { marked },
-            Outcome::Done(_) | Outcome::Shift => unreachable!("not a pending outcome"),
+            Outcome::Done(_) | Outcome::Shift | Outcome::ColdMiss { .. } => {
+                unreachable!("not a pending outcome")
+            }
         }
     }
 
@@ -185,6 +185,7 @@ impl Step {
             pending @ (Outcome::Disk { .. } | Outcome::RetryLater { .. }) => {
                 Self::from_pending::<K, V>(pending)
             }
+            Outcome::ColdMiss { .. } => unreachable!("cross-tier RMW owns the cold lookup"),
             // Marked requests never shift; be conservative if one does.
             Outcome::Shift => Step::RetryLater { marked: false },
         }
@@ -219,7 +220,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         )
     }
 
-    pub(crate) fn reserve_pending_id(&mut self) -> u64 {
+    pub(super) fn reserve_pending_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         id
@@ -240,6 +241,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             version: self.version,
             marked: lock_guard.armed,
             awaiting_io: false,
+            parked: false,
             #[cfg(feature = "stats")]
             tracked,
         };
@@ -632,6 +634,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     pub(super) fn advance(&mut self, id: u64, mut entry: Entry<K, V>, step: Step) {
+        entry.parked = matches!(step, Step::Park { .. });
         match step {
             Step::Done => {
                 #[cfg(feature = "stats")]

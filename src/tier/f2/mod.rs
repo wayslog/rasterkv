@@ -7,6 +7,8 @@ pub mod config;
 mod migrate;
 mod routed_rmw;
 pub mod session;
+#[cfg(test)]
+mod test_device;
 
 pub use checkpoint::{
     DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase,
@@ -618,7 +620,6 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         }
         Ok(F2Session {
             buckets,
-            rmw_buffer: None,
             store: self,
             guid,
             user,

@@ -2,14 +2,11 @@
 //! (`ColdIndex`, `ColdStore`, `F2Kv`).
 #[cfg(feature = "stats")]
 use super::EntryStats;
-use super::pending::{
-    PendingExternal, PendingRead, PendingRoutedHotRmw, Step, unlock_discarded_old_lock,
-};
-use super::{Entry, MarkedLockGuard, Session};
+use super::pending::{PendingRead, unlock_discarded_old_lock};
+use super::{MarkedLockGuard, Session};
 use crate::common::epoch::{EpochGuard, SlotId};
 use crate::common::notify::PendingNotifier;
 use crate::common::reclaim::{DiskPin, pin_log};
-use crate::store::cpr_gate::OpMode;
 use crate::store::ops::Outcome;
 use crate::store::state::{Action, Phase};
 use crate::types::address::Address;
@@ -18,8 +15,6 @@ use crate::types::status::Status;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-#[cfg(feature = "stats")]
-use std::time::Instant;
 
 pub(crate) enum IndexHit<R, P = R> {
     Resident(R),
@@ -139,10 +134,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         self.store.epoch.scoped_protection(self.slot())
     }
 
+    #[cfg(test)]
     pub(crate) fn set_serial(&mut self, serial: u64) {
         self.serial = serial;
     }
 
+    #[cfg(test)]
     pub(crate) fn phase(&self) -> Phase {
         self.phase
     }
@@ -254,6 +251,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     }
                 }
                 Outcome::RetryLater { .. } => {}
+                Outcome::ColdMiss { .. } => unreachable!("cold reads cannot request another tier"),
             }
             #[cfg(feature = "stats")]
             if let Some(ref tracker) = tracker {
@@ -317,285 +315,5 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             .index
             .find(hash)
             .map_or(Address::INVALID, |slot| slot.entry.address())
-    }
-
-    pub(crate) fn rmw_head(&self, hash: u64) -> Address {
-        self.store
-            .index
-            .find(hash)
-            .map_or(Address::INVALID, |slot| {
-                self.store.skip_read_cache(slot.entry.address())
-            })
-    }
-
-    /// # Safety
-    /// Any supplied `*const V` must be properly aligned and point to a complete,
-    /// initialized `V` that stays live for the duration of this call.
-    pub(crate) unsafe fn insert_rmw_if_head<C: RmwContext<K, V>>(
-        &self,
-        ctx: &mut C,
-        mode: OpMode,
-        expected: Address,
-        source: Option<*const V>,
-        #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> (Outcome, Option<u64>) {
-        // SAFETY: caller upholds source pointer validity.
-        unsafe {
-            self.store.insert_rmw_if_head(
-                self.slot(),
-                ctx,
-                mode,
-                expected,
-                source,
-                #[cfg(feature = "stats")]
-                invalidations,
-            )
-        }
-    }
-
-    /// Hot-tier RMW probe for F2 routed RMWs (`CREATE = false, ABORT = true`).
-    /// Returns `(begin, head, status)` where `(begin, head)` is the fresh hot
-    /// snapshot observed right before the attempt. If the hot lookup goes
-    /// pending and later resolves to `NotFound`/`Aborted`, the entry stays
-    /// parked in `self.pending` (keeping its version and any old-side lock)
-    /// while `on_fallback` receives `(entry_id, begin, head, ctx, status)`.
-    pub(crate) fn rmw_routed<C, F>(
-        &mut self,
-        ctx: &mut C,
-        serial: u64,
-        hash: u64,
-        #[cfg(feature = "stats")] collect: bool,
-        #[cfg(feature = "stats")] invalidations: &mut u32,
-        on_fallback: F,
-    ) -> (Address, Address, Status)
-    where
-        C: RmwContext<K, V> + Clone + 'static,
-        F: FnMut(u64, Address, Address, &mut C, Status) + 'static,
-    {
-        if !self.plain {
-            self.heavy_enter();
-            self.assist_compaction();
-        }
-        let previous = std::mem::replace(&mut self.serial, serial);
-        loop {
-            let begin = self.store.hlog.begin.load();
-            let head = self.rmw_head(hash);
-            if self.plain && head == Address::INVALID {
-                return (begin, head, Status::NotFound);
-            }
-            match self.store.internal_rmw::<false, true, C>(
-                self.slot(),
-                ctx,
-                self.mode(),
-                #[cfg(feature = "stats")]
-                invalidations,
-            ) {
-                Outcome::Done(status) => return (begin, head, status),
-                Outcome::Shift => self.shift(previous, serial),
-                outcome => {
-                    if !outcome.pin_disk(self.store, self.disk_pin, self.mode(), ctx) {
-                        continue;
-                    }
-                    let lock_guard = MarkedLockGuard::new(self.store, hash, &outcome);
-                    let op = PendingRoutedHotRmw {
-                        id: self.next_id,
-                        ctx: ctx.clone(),
-                        on_fallback,
-                        observed: outcome.observed_address(),
-                        begin,
-                        head,
-                    };
-                    let status = self.suspend_tracked(
-                        outcome,
-                        op,
-                        lock_guard,
-                        #[cfg(feature = "stats")]
-                        collect.then_some((crate::stats::StatsOpKind::Rmw, *invalidations)),
-                    );
-                    return (begin, head, status);
-                }
-            }
-        }
-    }
-
-    /// Re-runs a hot-tier RMW probe on an already-parked entry `id`, preserving
-    /// its `version` and `marked` old-side lock across retries.
-    pub(crate) fn retry_hot_rmw_on_entry<C, F>(
-        &mut self,
-        id: u64,
-        ctx: &mut C,
-        on_fallback: F,
-    ) -> (Address, Address, Outcome)
-    where
-        C: RmwContext<K, V> + Clone + 'static,
-        F: FnMut(u64, Address, Address, &mut C, Status) + 'static,
-    {
-        let hash = ctx.key_hash();
-        let mode = self.entry_mode(self.pending.get(id).expect("pending entry"));
-        loop {
-            let begin = self.store.hlog.begin.load();
-            let head = self.rmw_head(hash);
-            if mode.plain && head == Address::INVALID {
-                return (begin, head, Outcome::Done(Status::NotFound));
-            }
-            #[cfg(feature = "stats")]
-            let mut invalidations = 0u32;
-            let outcome = self.store.internal_rmw::<false, true, C>(
-                self.slot(),
-                ctx,
-                mode,
-                #[cfg(feature = "stats")]
-                &mut invalidations,
-            );
-            #[cfg(feature = "stats")]
-            if invalidations != 0 {
-                self.add_entry_invalidations(id, invalidations);
-            }
-            if matches!(outcome, Outcome::Done(_) | Outcome::Shift) {
-                return (begin, head, outcome);
-            }
-            if !outcome.pin_disk(self.store, self.disk_pin, mode, ctx) {
-                continue;
-            }
-            let op = PendingRoutedHotRmw {
-                id,
-                ctx: ctx.clone(),
-                on_fallback,
-                observed: outcome.observed_address(),
-                begin,
-                head,
-            };
-            let step = Step::from_pending::<K, V>(outcome);
-            let mut entry = self.pending.remove(id).expect("pending entry");
-            entry.op = Box::new(op);
-            self.advance(id, entry, step);
-            return (begin, head, Outcome::Done(Status::Pending));
-        }
-    }
-
-    /// Acquires the old-side checkpoint lock for a routed RMW about to consult
-    /// cold storage during `Phase::Prepare`. Returns `Ok(true)` if locked,
-    /// `Ok(false)` outside `Prepare`, or `Err(())` if a `v+1` writer won and
-    /// the caller must shift.
-    pub(crate) fn try_lock_old_for_routed(&self, hash: u64) -> Result<bool, ()> {
-        if self.phase != Phase::Prepare {
-            return Ok(false);
-        }
-        let locks = self
-            .store
-            .locks()
-            .expect("checkpoint locks exist in PREPARE");
-        if !locks.try_lock_old(hash) {
-            return Err(());
-        }
-        let locked_latest = self.store.locked_latest_version(hash);
-        if self.store.entry_requires_shift(locked_latest, self.version) {
-            locks.unlock_old(hash);
-            return Err(());
-        }
-        Ok(true)
-    }
-
-    pub(crate) fn unlock_old_for_routed(&self, hash: u64) {
-        let locks = self
-            .store
-            .locks()
-            .expect("marked requests outlive the checkpoint");
-        locks.unlock_old(hash);
-    }
-
-    /// Inserts a parked external placeholder in `self.pending` (keeping `version`
-    /// and any held `old_lock` alive across `Prepare` / `WaitPending`).
-    pub(crate) fn park_external(
-        &mut self,
-        id: u64,
-        hash: u64,
-        marked: bool,
-        #[cfg(feature = "stats")] tracked: Option<(crate::stats::StatsOpKind, u32)>,
-    ) {
-        #[cfg(feature = "stats")]
-        let tracked = tracked.map(|(kind, invalidations)| {
-            self.store.stats.record_pending_start(kind);
-            EntryStats::Local {
-                kind,
-                iops: 0,
-                invalidations,
-                started: Instant::now(),
-            }
-        });
-        let entry = Entry {
-            op: Box::new(PendingExternal {
-                hash,
-                on_retry: None,
-            }),
-            version: self.version,
-            marked,
-            awaiting_io: false,
-            #[cfg(feature = "stats")]
-            tracked,
-        };
-        self.pending.insert(id, entry);
-    }
-
-    #[cfg(feature = "stats")]
-    pub(crate) fn add_entry_invalidations(&mut self, id: u64, invalidations: u32) {
-        if let Some(entry) = self.pending.get_mut(id)
-            && let Some(EntryStats::Local {
-                invalidations: inv, ..
-            }) = entry.tracked.as_mut()
-        {
-            *inv = inv.saturating_add(invalidations);
-        }
-    }
-
-    pub(crate) fn set_external_parked(&mut self, id: u64, hash: u64) {
-        let entry = self.pending.get_mut(id).expect("pending entry");
-        entry.op = Box::new(PendingExternal {
-            hash,
-            on_retry: None,
-        });
-    }
-
-    pub(crate) fn set_external_retry(
-        &mut self,
-        id: u64,
-        hash: u64,
-        marked: bool,
-        on_retry: Box<dyn FnMut()>,
-    ) {
-        let entry = self.pending.get_mut(id).expect("pending entry");
-        entry.op = Box::new(PendingExternal {
-            hash,
-            on_retry: Some(on_retry),
-        });
-        entry.marked |= marked;
-        self.retry.push(id);
-    }
-
-    pub(crate) fn finish_pending_entry(&mut self, id: u64) {
-        let entry = self.pending.remove(id).expect("pending entry");
-        self.advance(id, entry, Step::Done);
-    }
-
-    pub(crate) fn entry_mode_by_id(&self, id: u64) -> OpMode {
-        self.entry_mode(self.pending.get(id).expect("pending entry"))
-    }
-
-    pub(crate) fn release_pending_old_lock(&mut self, id: u64) {
-        let entry = self.pending.get_mut(id).expect("pending entry");
-        if entry.marked {
-            let locks = self
-                .store
-                .locks()
-                .expect("marked requests outlive the checkpoint");
-            locks.unlock_old(entry.op.hash());
-            entry.marked = false;
-        }
-    }
-
-    pub(crate) fn reset_pending_version(&mut self, id: u64) {
-        self.release_pending_old_lock(id);
-        let entry = self.pending.get_mut(id).expect("pending entry");
-        entry.version = self.version;
     }
 }
