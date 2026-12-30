@@ -30,9 +30,23 @@ RasterKV is a Rust implementation of FASTER that follows the FASTER C++ contract
 
 **CPR checkpoint:** A concurrent prefix-recovery checkpoint of the index, the hybrid log, or both, using the phases Prepare, InProgress, WaitPending, WaitFlush, PersistenceCallback, and Rest.
 
-**Group-commit WAL (`WalConfig`, `WalCodec`, `ADR-0010`):** An optional sidecar Write-Ahead Log (`FasterKv::open_with_wal`, `FasterKv::with_device_and_wal`, `F2Kv::open_with_wal`) providing `RPO = 0` per-write durability without altering C++ FASTER on-disk checkpoint or HLog formats (`ADR-0009`). Mutations serialize per-key post-images (`Upsert` / `Delete`) into CRC32C-checked frames (`RASTWSEG` / `RWL`) and wait outside locks and epoch protection for a Leader-Follower batch `fdatasync` (`sync_data` on pre-allocated segments) before returning `Status::Ok`. Checkpoints record CPR version and LSN cuts in `<wal_dir>/manifest` (`RASTERW1`) and prune older WAL segments only after checkpoint publication (after Phase 2 in `F2Kv`). Built-in scalar, atomic, `[u8; N]`, and `SpanByte*` types implement `WalCodec` automatically; custom `Key` and `Value` types used without WAL do not need to implement `WalCodec`.
+**Group-commit WAL (`WalConfig`, `WalCodec`, `ADR-0010`):** An optional sidecar Write-Ahead Log (`FasterKv::open_with_wal`, `FasterKv::with_device_and_wal`, `F2Kv::open_with_wal`) providing `RPO = 0` across crashes and power loss for writes acknowledged after synchronization, without altering C++ FASTER on-disk checkpoint or HLog formats (`ADR-0009`). By default, mutations serialize per-key post-images (`Upsert` / `Delete`) into CRC32C-checked frames (`RASTWSEG` / `RWL`) and wait outside locks and epoch protection for a Leader-Follower batch `fdatasync` (`sync_data` on pre-allocated segments) before returning `Status::Ok`. Checkpoints record CPR version and LSN cuts in `<wal_dir>/manifest` (`RASTERW1`) and prune older WAL segments only after checkpoint publication (after Phase 2 in `F2Kv`). Built-in scalar, atomic, `[u8; N]`, and `SpanByte*` types implement `WalCodec` automatically. Custom `Key` and `Value` types used without WAL do not need to implement `WalCodec`.
 
 **WAL checkpoint cut:** The LSN boundary captured before a checkpoint starts, flushed durable before checkpoint publication, and recorded into the WAL manifest only after publication so older WAL segments can be pruned safely. _Avoid_: WAL checkpoint, auto checkpoint cut.
+
+**WAL recovery mode:** The policy for handling damaged WAL history. Strict recovery limits automatic repair to the final segment, while point-in-time recovery can also discard a damaged suffix starting in an earlier segment.
+
+**Contiguous WAL prefix:** An uninterrupted sequence of complete, valid frames with consecutive segment numbers and LSNs. It starts immediately after a verified WAL checkpoint cut or, without a checkpoint, at LSN 1 in segment 0.
+
+**WAL gap:** A break in the required sequence of WAL segments or LSNs. Losing entire trailing segments leaves no detectable gap when the remaining history is contiguous and still satisfies the checkpoint's retention requirements.
+
+**WAL truncation point:** The first expected LSN in a WAL suffix discarded during recovery. A clean end of log, including unused preallocated space, has no truncation point.
+
+**Checkpoint-only recovery:** Recovery from a verified checkpoint when WAL damage leaves no contiguous prefix after the WAL checkpoint cut. The first new write takes the LSN immediately after the cut.
+
+**WAL recovery marker:** A frame at a nonzero WAL checkpoint cut that records a completed checkpoint-only recovery. It carries no mutation and consumes no new LSN.
+
+**WAL recovery outcome:** The result of a successful open, indicating whether the WAL needed no repair, was repaired while retaining a contiguous prefix, or required checkpoint-only recovery.
 
 **Write batch:** An ordered multi-key mutation unit (`Put`, `Delete`, `RMW`) that folds same-key operations, runs under one session serial number and CPR checkpoint version, persists atomically as a single compound WAL frame when logging is requested on a WAL-enabled store, and exposes Read-Committed runtime visibility. _Avoid_: transaction, snapshot batch.
 
