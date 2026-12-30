@@ -686,8 +686,9 @@ impl<K: Key, V: Value> F2Kv<K, V> {
 impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K, V> {
     /// Opens a two-tier `F2Kv` store with the sidecar Group-Commit WAL enabled,
     /// automatically discovering and recovering the latest joint checkpoint (if
-    /// any) and replaying all post-checkpoint committed WAL records into the hot
-    /// tier so zero acknowledged writes are lost across crashes or power loss (`RPO = 0`).
+    /// any) and replaying the retained WAL records into the hot tier.
+    /// Synchronized writes survive process crashes and power loss. Recovery
+    /// from media damage can discard acknowledged writes. See [`crate::WalRecoveryMode`].
     ///
     /// Custom `Key` and `Value` types used without WAL do **not** need to
     /// implement [`crate::types::WalCodec`].
@@ -695,7 +696,7 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         config: F2Config,
         wal_config: crate::wal::WalConfig,
     ) -> io::Result<(Self, crate::wal::WalRecoverySummary)> {
-        use crate::wal::WalEngine;
+        use crate::wal::WalOpenState;
 
         config.validate()?;
         wal_config.validate()?;
@@ -712,11 +713,11 @@ impl<K: Key + crate::types::WalCodec, V: Value + crate::types::WalCodec> F2Kv<K,
         // Durably create and sync all F2 storage directories (`root`, `cold`,
         // `cold-index`, `hot`, and every missing ancestor up to their existing
         // filesystem parents) BEFORE opening any `FileDevice` (which runs plain
-        // `fs::create_dir_all`) or `WalEngine::open`, so joint checkpoints and
+        // `fs::create_dir_all`) or `WalOpenState::open`, so joint checkpoints and
         // WAL pruning cannot lose newly created ancestor directory entries on
         // power loss even when `WalConfig::dir` lives outside `F2Config::root`.
         let dirs = open_directories(&config, true)?;
-        let wal_state = WalEngine::open(wal_dir, &wal_config)?;
+        let wal_state = WalOpenState::open(wal_dir, &wal_config)?;
         let mut store = Self::open_without_bg_resolved(config, dirs)?;
         let summary = recover_and_install_wal(&mut store, wal_state)?;
         if store.inner.hot_compaction.is_some() || store.inner.cold_compaction.is_some() {

@@ -487,19 +487,20 @@ fn select_baseline<R: Ord>(
 /// bypasses user sessions on the outer target and installs the WAL last.
 pub(crate) fn recover_and_install_wal<K, V, T>(
     target: &mut T,
-    mut state: WalOpenState,
+    state: WalOpenState,
 ) -> io::Result<WalRecoverySummary>
 where
     K: Key + WalCodec,
     V: Value + WalCodec,
     T: WalRecoveryTarget<K, V>,
 {
-    let manifest = state.manifest_checkpoint;
+    let manifest = state.manifest_checkpoint();
     let disk = map_status(
         target.probe_disk_baselines(manifest.map(|m| (m.index_token, m.log_token))),
         "WAL checkpoint discovery failed",
     )?;
-    let durable_lsn = state.engine.durable_lsn();
+    let scan = state.scan(disk.latest.is_some())?;
+    let durable_lsn = scan.durable_lsn;
     let selected = select_baseline(manifest, disk, durable_lsn)?;
     if let Some(checkpoint) = selected {
         map_status(
@@ -511,20 +512,27 @@ where
     let hot = target.hot_store();
     let replay = {
         let mut session = None;
-        state.replay(
+        scan.replay(
             selected.map(|c| c.committed_version),
             selected.map_or(0, |c| c.cut_lsn),
-            &mut |record| {
-                map_status(
-                    target.spill_hot_for_replay(|| drop(session.take())),
-                    "hot WAL replay spill failed",
-                )?;
-                let s = session.get_or_insert_with(|| hot.start_session());
+            &mut |record, replay| {
+                let active = if replay {
+                    map_status(
+                        target.spill_hot_for_replay(|| drop(session.take())),
+                        "hot WAL replay spill failed",
+                    )?;
+                    Some(session.get_or_insert_with(|| hot.start_session()))
+                } else {
+                    None
+                };
                 match record.kind {
-                    WalOpKind::Batch => unreachable!("WAL replay expands compound frames"),
+                    WalOpKind::Batch | WalOpKind::RecoveryMarker => {
+                        unreachable!("WAL replay only yields mutations")
+                    }
                     WalOpKind::Upsert => {
                         let mut ctx = WalReplayUpsert::<K, V>::new(record.key, record.value)
                             .ok_or_else(|| invalid("corrupt WAL upsert key/value payload"))?;
+                        let Some(s) = active else { return Ok(()) };
                         let status = s.upsert(&mut ctx, record.lsn);
                         if status != Status::Ok {
                             return Err(status_to_io_error(status, "WAL upsert replay failed"));
@@ -533,6 +541,7 @@ where
                     WalOpKind::Delete { force_tombstone } => {
                         let ctx = WalReplayDelete::<K>::new(record.key)
                             .ok_or_else(|| invalid("corrupt WAL delete key payload"))?;
+                        let Some(s) = active else { return Ok(()) };
                         let status = s.delete_with_options(
                             &ctx,
                             record.lsn,
@@ -550,13 +559,10 @@ where
         )?
     };
     hot.advance_rest_version_at_least(replay.min_next_version);
-    if let Some(adopted) = selected
-        && selected != manifest
-    {
-        state.engine.commit_checkpoint(adopted)?;
-    }
+    let outcome = scan.outcome;
+    let truncated_from_lsn = scan.truncated_from_lsn;
     let wal = Arc::new(StoreWal {
-        engine: Arc::new(state.engine),
+        engine: Arc::new(scan.finish(selected)?),
         encode_key: encode_wal_record_ptr::<K>,
         encode_val: encode_wal_record_ptr::<V>,
         cut_policy: T::CHECKPOINT_POLICY,
@@ -567,6 +573,8 @@ where
         checkpoint_log_token: selected.map(|c| c.log_token),
         replayed_records: replay.replayed_records,
         durable_lsn,
+        outcome,
+        truncated_from_lsn,
     })
 }
 
@@ -620,8 +628,9 @@ impl<K: Key, V: Value> FasterKv<K, V> {
 impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
     /// Opens a file-backed `FasterKv` with the sidecar Group-Commit WAL enabled,
     /// automatically restoring the latest committed CPR checkpoint (if any) and
-    /// replaying all post-checkpoint committed WAL records so zero acknowledged
-    /// writes are lost across process crashes or power loss (`RPO = 0`).
+    /// replaying the retained post-checkpoint WAL records. Synchronized writes
+    /// survive process crashes and power loss. Recovery from media damage can
+    /// discard acknowledged writes. See [`crate::WalRecoveryMode`].
     ///
     /// Custom `Key` and `Value` types used without WAL do **not** need to
     /// implement [`WalCodec`]; this constructor adds the [`WalCodec`] bound only
@@ -646,7 +655,7 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
         // (along with their existing parent directories) BEFORE `open_device`
         // runs plain `fs::create_dir_all`, so newly created store directory
         // entries cannot vanish on power loss after writes return `Status::Ok`.
-        let wal_state = WalEngine::open(wal_dir, &wal_config)?;
+        let wal_state = WalOpenState::open(wal_dir, &wal_config)?;
         create_dir_all_durable(&filepath)?;
         if let Some(ckpt_dir) = config.checkpoint_dir.as_ref()
             && ckpt_dir != &filepath
@@ -659,7 +668,8 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
 
     /// Opens a `FasterKv` backed by a custom [`Device`] with the sidecar
     /// Group-Commit WAL enabled, restoring any latest committed checkpoint and
-    /// replaying all post-checkpoint WAL records.
+    /// replaying the retained post-checkpoint WAL records. The same
+    /// [`crate::WalRecoveryMode`] rules apply as in [`Self::open_with_wal`].
     pub fn with_device_and_wal(
         config: StoreConfig,
         device: Arc<dyn Device>,
@@ -668,7 +678,7 @@ impl<K: Key + WalCodec, V: Value + WalCodec> FasterKv<K, V> {
         Self::validate_store_config(&config)?;
         wal_config.validate()?;
         let wal_dir = resolve_single_store_wal_dir(&config, &wal_config)?;
-        let wal_state = WalEngine::open(wal_dir, &wal_config)?;
+        let wal_state = WalOpenState::open(wal_dir, &wal_config)?;
         if let Some(ckpt_dir) = config.checkpoint_dir.as_ref() {
             create_dir_all_durable(ckpt_dir)?;
         }

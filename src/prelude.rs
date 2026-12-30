@@ -12,4 +12,4 @@ pub use crate::types::{
     UpsertContext, ValueSlot, WalCodec, WalWriteMode, WriteBatch, WriteBatchError,
     WriteBatchHandler, WriteOptions,
 };
-pub use crate::wal::{WalConfig, WalRecoverySummary};
+pub use crate::wal::{WalConfig, WalRecoveryMode, WalRecoveryOutcome, WalRecoverySummary};

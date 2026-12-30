@@ -65,6 +65,7 @@ fn wal_constructors_sync_every_missing_ancestor() {
                 dir: Some(wd.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             },
         )
     });
@@ -106,6 +107,7 @@ fn wal_constructors_sync_every_missing_ancestor() {
                 dir: Some(dev_wd.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             },
         )
     });

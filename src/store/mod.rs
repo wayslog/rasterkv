@@ -28,7 +28,7 @@ pub(crate) mod wal_hook;
 pub use crate::common::epoch::{
     EpochDiagnostics, LaggingSession, MAX_CONFIGURABLE_SLOTS, MAX_SLOTS,
 };
-pub use crate::wal::{WalConfig, WalRecoverySummary};
+pub use crate::wal::{WalConfig, WalRecoveryMode, WalRecoveryOutcome, WalRecoverySummary};
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
 pub use checkpoint_dirs::CheckpointDirs;
 pub use compact::CompactionResult;

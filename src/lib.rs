@@ -168,5 +168,8 @@ pub use {
         Address, DeleteOptions, Guid, Key, ReadOptions, RecordInfo, RmwOptions, Value, WalCodec,
         faster_hash, faster_hash_u64,
     },
-    wal::{DEFAULT_WAL_SEGMENT_BYTES, MIN_WAL_SEGMENT_BYTES, WalConfig, WalRecoverySummary},
+    wal::{
+        DEFAULT_WAL_SEGMENT_BYTES, MIN_WAL_SEGMENT_BYTES, WalConfig, WalRecoveryMode,
+        WalRecoveryOutcome, WalRecoverySummary,
+    },
 };

@@ -1,8 +1,8 @@
 //! Binary framing for WAL segment headers and CRC32C-checked mutation records.
 
 use crate::codec::wire::invalid;
-use crate::common::checksum::{checksum_word, crc32c};
-use std::io;
+use crate::common::checksum::{Crc32c, checksum_word, crc32c};
+use std::io::{self, Read};
 
 pub(crate) const SEGMENT_HEADER_BYTES: usize = 32;
 pub(crate) const RECORD_HEADER_BYTES: usize = 24;
@@ -18,6 +18,7 @@ pub(crate) enum WalOpKind {
     Upsert,
     Delete { force_tombstone: bool },
     Batch,
+    RecoveryMarker,
 }
 
 impl WalOpKind {
@@ -32,6 +33,7 @@ impl WalOpKind {
                 force_tombstone: true,
             } => 3,
             Self::Batch => 4,
+            Self::RecoveryMarker => 5,
         }
     }
 
@@ -46,6 +48,7 @@ impl WalOpKind {
                 force_tombstone: true,
             }),
             4 => Some(Self::Batch),
+            5 => Some(Self::RecoveryMarker),
             _ => None,
         }
     }
@@ -78,7 +81,7 @@ impl WalBatch {
         key: impl FnOnce(&mut Vec<u8>),
         value: impl FnOnce(&mut Vec<u8>),
     ) -> Result<(), u64> {
-        debug_assert_ne!(kind, WalOpKind::Batch);
+        debug_assert!(matches!(kind, WalOpKind::Upsert | WalOpKind::Delete { .. }));
         if self.count == 0 {
             self.bytes.extend_from_slice(&0u32.to_le_bytes());
         }
@@ -130,7 +133,7 @@ fn walk_batch(
             .split_first_chunk::<SUB_HEADER>()
             .ok_or_else(|| invalid("truncated WAL batch sub-record header"))?;
         let kind = WalOpKind::from_code(header[0])
-            .filter(|k| *k != WalOpKind::Batch)
+            .filter(|k| matches!(k, WalOpKind::Upsert | WalOpKind::Delete { .. }))
             .ok_or_else(|| invalid("invalid WAL batch operation"))?;
         let key_bytes = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
         let value_bytes = u32::from_le_bytes(header[5..].try_into().unwrap()) as usize;
@@ -159,14 +162,14 @@ fn walk_batch(
 }
 
 impl WalRecordRef<'_> {
-    pub(super) fn apply(
+    pub(super) fn visit_mutations(
         self,
-        apply: &mut dyn FnMut(WalRecordRef<'_>) -> io::Result<()>,
+        mut visit: impl FnMut(WalRecordRef<'_>) -> io::Result<()>,
     ) -> io::Result<u64> {
         if self.kind == WalOpKind::Batch {
-            walk_batch(&self, apply)
+            walk_batch(&self, visit)
         } else {
-            apply(self)?;
+            visit(self)?;
             Ok(1)
         }
     }
@@ -201,6 +204,9 @@ pub(crate) fn decode_frame_header(
     if matches!(kind, WalOpKind::Delete { .. }) && val_len != 0 {
         return Err("non-empty value payload in WAL delete record");
     }
+    if kind == WalOpKind::RecoveryMarker && (key_len != 0 || val_len != 0) {
+        return Err("non-empty WAL recovery marker");
+    }
     let Some(payload_end) = RECORD_HEADER_BYTES
         .checked_add(key_len)
         .and_then(|n| n.checked_add(val_len))
@@ -233,23 +239,23 @@ pub(crate) fn encode_segment_header(segment_seq: u64) -> [u8; SEGMENT_HEADER_BYT
 
 pub(crate) enum SegmentHeaderDecode {
     Valid(u64),
-    UnwrittenZero,
+    Damaged(&'static str),
     Corrupt(io::Error),
 }
 
 pub(crate) fn decode_segment_header(bytes: &[u8]) -> SegmentHeaderDecode {
     let probe = &bytes[..bytes.len().min(SEGMENT_HEADER_BYTES)];
     if probe.is_empty() || probe.iter().all(|&b| b == 0) {
-        return SegmentHeaderDecode::UnwrittenZero;
+        return SegmentHeaderDecode::Damaged("unwritten WAL segment header");
     }
     if bytes.len() < SEGMENT_HEADER_BYTES {
-        return SegmentHeaderDecode::Corrupt(invalid("truncated WAL segment header"));
+        return SegmentHeaderDecode::Damaged("truncated WAL segment header");
     }
     let header = &bytes[..SEGMENT_HEADER_BYTES];
     let stored = u64::from_le_bytes(header[24..32].try_into().expect("8B"));
     let expected = checksum_word(crc32c(&header[0..24]));
     if stored != expected {
-        return SegmentHeaderDecode::Corrupt(invalid("WAL segment header checksum mismatch"));
+        return SegmentHeaderDecode::Damaged("WAL segment header checksum mismatch");
     }
     if header[0..8] != SEGMENT_MAGIC {
         return SegmentHeaderDecode::Corrupt(invalid("unexpected WAL segment magic"));
@@ -301,31 +307,55 @@ pub(crate) enum FrameScan<'a> {
     },
     /// Clean zero-filled remainder of a pre-allocated segment (or exact EOF).
     ZeroTail,
-    /// Incomplete or checksum-mismatched frame (valid as an un-synced torn tail
-    /// on the final active segment; fatal corruption in an earlier closed segment).
+    /// Incomplete or checksum-mismatched frame. The recovery mode and
+    /// position in the WAL determine whether the suffix may be discarded.
     InvalidTail(&'static str),
     /// A valid checksum with an invalid body cannot be a torn suffix.
     Corrupt(io::Error),
 }
 
+/// Even an unknown opcode might have been written deliberately by a newer
+/// writer. Check the CRC before treating an invalid header as a torn frame.
+/// Never allocate a buffer based on the lengths in an invalid header.
+pub(super) fn check_invalid_header(
+    header: &[u8; RECORD_HEADER_BYTES],
+    reader: &mut dyn Read,
+    reason: &'static str,
+) -> io::Result<FrameScan<'static>> {
+    let key_len = u32::from_le_bytes(header[16..20].try_into().unwrap());
+    let val_len = u32::from_le_bytes(header[20..24].try_into().unwrap());
+    let mut remaining = u64::from(key_len) + u64::from(val_len);
+    let mut crc = Crc32c::new();
+    crc.update(header);
+    let mut scratch = [0; 8192];
+    while remaining > 0 {
+        let len = remaining.min(scratch.len() as u64) as usize;
+        match reader.read(&mut scratch[..len]) {
+            Ok(0) => return Ok(FrameScan::InvalidTail(reason)),
+            Ok(n) => {
+                crc.update(&scratch[..n]);
+                remaining -= n as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let mut trailer = [0; RECORD_TRAILER_BYTES];
+    match reader.read_exact(&mut trailer) {
+        Ok(()) if u64::from_le_bytes(trailer) == checksum_word(crc.finalize()) => {
+            Ok(FrameScan::Corrupt(invalid(reason)))
+        }
+        Ok(()) => Ok(FrameScan::InvalidTail(reason)),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            Ok(FrameScan::InvalidTail(reason))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn decode_next_frame(bytes: &[u8]) -> FrameScan<'_> {
-    if bytes.is_empty() {
+    if bytes.iter().all(|&b| b == 0) {
         return FrameScan::ZeroTail;
-    }
-    if bytes.len() < 4 {
-        return if bytes.iter().all(|&b| b == 0) {
-            FrameScan::ZeroTail
-        } else {
-            FrameScan::InvalidTail("truncated WAL frame tag")
-        };
-    }
-    let tag_and_op = u32::from_le_bytes(bytes[0..4].try_into().expect("4B"));
-    if tag_and_op == 0 {
-        return if bytes.iter().all(|&b| b == 0) {
-            FrameScan::ZeroTail
-        } else {
-            FrameScan::InvalidTail("non-zero bytes after zero WAL frame header")
-        };
     }
     if bytes.len() < MIN_RECORD_FRAME_BYTES {
         return FrameScan::InvalidTail("truncated WAL record header");
@@ -333,7 +363,10 @@ pub(crate) fn decode_next_frame(bytes: &[u8]) -> FrameScan<'_> {
     let header: &[u8; RECORD_HEADER_BYTES] = bytes[..RECORD_HEADER_BYTES].try_into().expect("24B");
     let parsed = match decode_frame_header(header) {
         Ok(parsed) => parsed,
-        Err(reason) => return FrameScan::InvalidTail(reason),
+        Err(reason) => {
+            return check_invalid_header(header, &mut &bytes[RECORD_HEADER_BYTES..], reason)
+                .expect("slice reads cannot fail");
+        }
     };
     if bytes.len() < parsed.frame_bytes {
         return FrameScan::InvalidTail("truncated WAL record payload or trailer");

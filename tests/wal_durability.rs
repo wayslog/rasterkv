@@ -4,6 +4,8 @@
 
 #[path = "wal_durability/anchors.rs"]
 mod anchors;
+#[path = "wal_durability/recovery.rs"]
+mod recovery;
 
 use rasterkv::prelude::*;
 use rasterkv::{
@@ -410,6 +412,7 @@ fn custom_wal_codec_and_atomic_span_byte_survive_uncheckpointed_crash_with_zero_
                 dir: Some(wal_dir.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             },
         )
         .unwrap();
@@ -436,6 +439,7 @@ fn custom_wal_codec_and_atomic_span_byte_survive_uncheckpointed_crash_with_zero_
                 dir: Some(wal_dir),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             },
         )
         .unwrap();
@@ -534,9 +538,8 @@ fn concurrent_group_commit_same_key_rmw_and_cpr_cut_recover_exact_counts() {
     let dir = TempDir::new("concurrent-cpr-wal");
     let log_dir = dir.0.join("store");
     let wal_cfg = WalConfig {
-        dir: None, // default `<filepath>/wal`
         segment_bytes: 64 * 1024,
-        pre_allocate: true,
+        ..WalConfig::default()
     };
     let make_cfg = || StoreConfig {
         index_buckets: 1 << 10,
@@ -710,9 +713,8 @@ fn f2_open_with_wal_recovers_pre_checkpoint_compaction_and_aborted_phase2_checkp
     let dir = TempDir::new("f2-wal");
     let root = dir.0.join("f2-root");
     let wal_cfg = WalConfig {
-        dir: None, // default `<root>/wal`
         segment_bytes: 64 * 1024,
-        pre_allocate: true,
+        ..WalConfig::default()
     };
     let make_f2_cfg = || {
         let mut cfg = F2Config::new(&root);
@@ -1213,6 +1215,7 @@ fn pending_disk_delete_replay_stale_manifest_and_config_options() {
         dir: Some(fail_wal.clone()),
         segment_bytes: 64 * 1024,
         pre_allocate: false,
+        ..WalConfig::default()
     };
     let fail_store_cfg = || StoreConfig {
         index_buckets: 64,
@@ -1741,6 +1744,7 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
         dir: Some(f2_wal_dir.clone()),
         segment_bytes: 64 * 1024,
         pre_allocate: false,
+        ..WalConfig::default()
     };
     let stale_f2_manifest = {
         let (mut f2, _) =
@@ -1974,6 +1978,7 @@ fn aborted_checkpoint_version_bump_and_cpp_version_zero_checkpoint_never_revert_
         dir: Some(f2_guard_wal.clone()),
         segment_bytes: 64 * 1024,
         pre_allocate: false,
+        ..WalConfig::default()
     };
     {
         let (mut f2, _) =
@@ -2051,6 +2056,7 @@ fn single_store_disk_pending_rmw_and_f2_cross_tier_routed_rmw_with_wal() {
         dir: Some(single_wal.clone()),
         segment_bytes: 64 * 1024,
         pre_allocate: false,
+        ..WalConfig::default()
     };
 
     {
@@ -2156,6 +2162,7 @@ fn single_store_disk_pending_rmw_and_f2_cross_tier_routed_rmw_with_wal() {
                 dir: Some(fast_wal.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             },
         )
         .unwrap();
@@ -2191,6 +2198,7 @@ fn single_store_disk_pending_rmw_and_f2_cross_tier_routed_rmw_with_wal() {
         dir: Some(f2_wal.clone()),
         segment_bytes: 64 * 1024,
         pre_allocate: false,
+        ..WalConfig::default()
     };
 
     {

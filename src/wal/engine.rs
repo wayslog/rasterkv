@@ -1,10 +1,9 @@
 //! Leader-Follower batch-`fdatasync` Group-Commit WAL engine, segment rotation,
 //! crash-recovery scanner, and post-checkpoint segment pruning.
 
-use super::WalConfig;
 use super::frame::{
     FrameScan, MIN_RECORD_FRAME_BYTES, RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES,
-    SegmentHeaderDecode, WalBatch, WalOpKind, WalRecordRef, append_record_frame,
+    SegmentHeaderDecode, WalBatch, WalOpKind, append_record_frame, check_invalid_header,
     decode_frame_header, decode_next_frame, decode_segment_header, encode_segment_header,
 };
 use super::manifest::{WalCheckpointRef, WalManifest};
@@ -102,17 +101,11 @@ fn read_next_frame_stream<'a>(
     frame_buf: &'a mut Vec<u8>,
 ) -> io::Result<FrameScan<'a>> {
     let remaining = limit - offset;
-    if remaining == 0 {
-        return Ok(FrameScan::ZeroTail);
-    }
-    let mut first = [0u8; 4];
-    let first_len = remaining.min(4) as usize;
-    reader.read_exact(&mut first[..first_len])?;
-    if first[..first_len].iter().all(|&b| b == 0) {
-        if first_len < 4 || remaining == 4 {
-            return Ok(FrameScan::ZeroTail);
-        }
-        return if stream_is_all_zero(&mut reader.by_ref().take(remaining - 4))? {
+    let mut prefix = [0; MIN_RECORD_FRAME_BYTES];
+    let limit = remaining.min(prefix.len() as u64) as usize;
+    let n = read_up_to(reader, &mut prefix[..limit])?;
+    if prefix == [0; MIN_RECORD_FRAME_BYTES] {
+        return if stream_is_all_zero(&mut reader.by_ref().take(remaining - n as u64))? {
             Ok(FrameScan::ZeroTail)
         } else {
             Ok(FrameScan::InvalidTail(
@@ -120,22 +113,19 @@ fn read_next_frame_stream<'a>(
             ))
         };
     }
-    if first_len < 4 {
-        return Ok(FrameScan::InvalidTail("truncated WAL frame tag"));
-    }
-    if remaining < MIN_RECORD_FRAME_BYTES as u64 {
+    if n < MIN_RECORD_FRAME_BYTES {
         return Ok(FrameScan::InvalidTail("truncated WAL record header"));
     }
-    let mut header = [0u8; RECORD_HEADER_BYTES];
-    header[0..4].copy_from_slice(&first);
-    reader.read_exact(&mut header[4..RECORD_HEADER_BYTES])?;
 
-    // Validate frame magic, opcode, LSN, and checked `usize` length BEFORE
-    // growing `frame_buf` so torn/garbage headers cannot trigger unbounded
-    // heap allocations or 32-bit `u64 as usize` truncation.
-    let parsed = match decode_frame_header(&header) {
+    // Check lengths before growing the reusable buffer. Even for an
+    // unrecognizable header, a valid checksum rules out a torn write.
+    let (header, initial) = prefix.split_first_chunk::<RECORD_HEADER_BYTES>().unwrap();
+    let parsed = match decode_frame_header(header) {
         Ok(parsed) => parsed,
-        Err(reason) => return Ok(FrameScan::InvalidTail(reason)),
+        Err(reason) => {
+            let tail = reader.by_ref().take(remaining - n as u64);
+            return check_invalid_header(header, &mut initial.chain(tail), reason);
+        }
     };
     if (parsed.frame_bytes as u64) > remaining {
         return Ok(FrameScan::InvalidTail(
@@ -144,8 +134,8 @@ fn read_next_frame_stream<'a>(
     }
     frame_buf.clear();
     frame_buf.resize(parsed.frame_bytes, 0);
-    frame_buf[..RECORD_HEADER_BYTES].copy_from_slice(&header);
-    reader.read_exact(&mut frame_buf[RECORD_HEADER_BYTES..parsed.frame_bytes])?;
+    frame_buf[..n].copy_from_slice(&prefix);
+    reader.read_exact(&mut frame_buf[n..])?;
     Ok(decode_next_frame(frame_buf))
 }
 
@@ -173,18 +163,21 @@ fn list_wal_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let mut segments = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
         };
         if let Some(seq) = parse_segment_file_name(name) {
+            if !entry.file_type()?.is_file() {
+                return Err(invalid("WAL segment must be a regular file"));
+            }
             segments.push((seq, entry.path()));
         }
     }
     segments.sort_by_key(|(seq, _)| *seq);
+    if segments.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(invalid("duplicate WAL segment number"));
+    }
     Ok(segments)
 }
 
@@ -392,92 +385,10 @@ impl WriterIo {
     }
 }
 
-struct ValidatedSegment {
-    path: PathBuf,
-    valid_end: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct WalReplayOutcome {
-    pub(crate) replayed_records: u64,
-    /// Minimum safe CPR `SystemState::version` required before accepting new
-    /// post-recovery writes so WAL `op_version` remains monotonic even after
-    /// aborted checkpoints or C++ FASTER version resets.
-    pub(crate) min_next_version: Option<u32>,
-}
-
-#[inline]
-fn max_cpr_version(current: Option<u32>, candidate: u32) -> Option<u32> {
-    Some(match current {
-        Some(cur) if (candidate.wrapping_sub(cur) as i32) <= 0 => cur,
-        _ => candidate,
-    })
-}
-
-pub(crate) struct WalOpenState {
-    pub(crate) engine: WalEngine,
-    pub(crate) manifest_checkpoint: Option<WalCheckpointRef>,
-    /// Metadata for validated segments (`seq >= min_kept_segment`) replayed in
-    /// bounded-memory streaming fashion without loading all WAL bytes into RAM.
-    segments_to_replay: Vec<ValidatedSegment>,
-}
-
-impl WalOpenState {
-    /// Streams and replays all validated WAL frames whose `lsn > skip_up_to_lsn`
-    /// AND (if `committed_version` is `Some(v)`)
-    /// `(op_version.wrapping_sub(v) as i32) > 0`.
-    pub(crate) fn replay(
-        &mut self,
-        committed_version: Option<u32>,
-        skip_up_to_lsn: u64,
-        apply: &mut dyn FnMut(WalRecordRef<'_>) -> io::Result<()>,
-    ) -> io::Result<WalReplayOutcome> {
-        let segments = std::mem::take(&mut self.segments_to_replay);
-        let mut frame_buf = Vec::new();
-        let mut replayed = 0u64;
-        let mut min_next_version = None;
-        for seg in segments {
-            if seg.valid_end <= SEGMENT_HEADER_BYTES as u64 {
-                continue;
-            }
-            let mut file = File::open(&seg.path)?;
-            file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES as u64))?;
-            let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
-            let mut offset = SEGMENT_HEADER_BYTES as u64;
-            while offset < seg.valid_end {
-                match read_next_frame_stream(&mut reader, offset, seg.valid_end, &mut frame_buf)? {
-                    FrameScan::Record {
-                        record,
-                        frame_bytes,
-                    } => {
-                        offset += frame_bytes as u64;
-                        let in_checkpoint = committed_version
-                            .is_some_and(|v| (record.op_version.wrapping_sub(v) as i32) <= 0);
-                        if record.lsn <= skip_up_to_lsn || in_checkpoint {
-                            min_next_version = max_cpr_version(
-                                min_next_version,
-                                record.op_version.wrapping_add(1),
-                            );
-                            continue;
-                        }
-                        min_next_version = max_cpr_version(min_next_version, record.op_version);
-                        replayed += record.apply(apply)?;
-                    }
-                    FrameScan::Corrupt(err) => return Err(err),
-                    FrameScan::ZeroTail | FrameScan::InvalidTail(_) => {
-                        return Err(invalid(
-                            "previously validated WAL frame changed during replay",
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(WalReplayOutcome {
-            replayed_records: replayed,
-            min_next_version,
-        })
-    }
-}
+mod recovery;
+pub(crate) use recovery::WalOpenState;
+#[cfg(test)]
+pub(super) use recovery::WalScan;
 
 /// Concurrent Group-Commit Write-Ahead Log engine.
 pub(crate) struct WalEngine {
@@ -491,210 +402,23 @@ pub(crate) struct WalEngine {
 }
 
 impl WalEngine {
-    /// Opens `<dir>`, durably creates missing WAL directory entries, validates
-    /// the manifest and existing WAL segments in bounded memory, repairs any
-    /// torn un-synced power-loss tail on the final segment, and prepares an
-    /// active segment cursor for subsequent group-commit appends.
-    pub(crate) fn open(dir: PathBuf, config: &WalConfig) -> io::Result<WalOpenState> {
-        config.validate()?;
-        create_dir_all_durable(&dir)?;
-        let manifest = WalManifest::read_optional(&dir)?.unwrap_or_default();
-        let all_segments = list_wal_segments(&dir)?;
-
-        let mut kept_segments = Vec::new();
-        for (seq, path) in all_segments {
-            if seq < manifest.min_kept_segment {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            kept_segments.push((seq, path));
-        }
-
-        let cut_lsn = manifest.checkpoint.map_or(0, |c| c.cut_lsn);
-        let requires_retained_segment = manifest.min_kept_segment > 0 || cut_lsn > 0;
-
-        // If a newly rotated trailing segment (`last_seq > min_kept_segment`, or
-        // `seq == 0` before any checkpoint manifest requires retained records) has
-        // an unwritten or torn header from a crash mid-rotation, remove it cleanly.
-        // Never remove the required anchor segment `min_kept_segment` when `manifest`
-        // demands retained WAL history.
-        if let Some(&(last_seq, ref last_path)) = kept_segments.last() {
-            let is_required_anchor =
-                requires_retained_segment && last_seq == manifest.min_kept_segment;
-            let mut file = File::open(last_path)?;
-            match read_segment_header_stream(&mut file)? {
-                SegmentHeaderDecode::Valid(_) => {}
-                SegmentHeaderDecode::UnwrittenZero | SegmentHeaderDecode::Corrupt(_)
-                    if !is_required_anchor && stream_is_all_zero(&mut file)? =>
-                {
-                    drop(file);
-                    fs::remove_file(last_path)?;
-                    sync_dir(&dir)?;
-                    kept_segments.pop();
-                }
-                SegmentHeaderDecode::Corrupt(err) => return Err(err),
-                SegmentHeaderDecode::UnwrittenZero => {
-                    return Err(invalid(
-                        "uninitialized or zeroed WAL segment header on required segment",
-                    ));
-                }
-            }
-        }
-
-        if kept_segments.is_empty() && requires_retained_segment {
-            return Err(invalid("missing retained WAL segment required by manifest"));
-        }
-
-        let mut highest_lsn = cut_lsn;
-        let mut prev_lsn: Option<u64> = None;
-        let mut segment_first_lsns = BTreeMap::new();
-        let mut segments_to_replay = Vec::with_capacity(kept_segments.len());
-        let mut active: Option<ActiveSegment> = None;
-        let mut next_segment_seq = manifest.min_kept_segment;
-        let mut frame_buf = Vec::new();
-
-        let total_kept = kept_segments.len();
-        for (idx, (seq, path)) in kept_segments.into_iter().enumerate() {
-            let is_last = idx + 1 == total_kept;
-            if seq != next_segment_seq {
-                return Err(invalid("missing WAL segment file in sequence"));
-            }
-            next_segment_seq = seq + 1;
-
-            let mut file = File::open(&path)?;
-            let file_len = file.metadata()?.len();
-            match read_segment_header_stream(&mut file)? {
-                SegmentHeaderDecode::Valid(header_seq) if header_seq == seq => {}
-                SegmentHeaderDecode::Valid(_) => {
-                    return Err(invalid("WAL segment sequence number mismatch"));
-                }
-                SegmentHeaderDecode::UnwrittenZero => {
-                    return Err(invalid("uninitialized interior WAL segment header"));
-                }
-                SegmentHeaderDecode::Corrupt(err) => return Err(err),
-            }
-
-            let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
-            let mut offset = SEGMENT_HEADER_BYTES as u64;
-            let mut seg_first_lsn: Option<u64> = None;
-            let mut had_nonzero_tail = false;
-            while offset < file_len {
-                match read_next_frame_stream(&mut reader, offset, file_len, &mut frame_buf)? {
-                    FrameScan::Record {
-                        record,
-                        frame_bytes,
-                    } => {
-                        match prev_lsn {
-                            None => {
-                                if record.lsn > cut_lsn.saturating_add(1) {
-                                    return Err(invalid("leading LSN gap in retained WAL segment"));
-                                }
-                            }
-                            Some(expected_prev) if record.lsn != expected_prev + 1 => {
-                                if is_last {
-                                    // Out-of-order / stale sector beyond the synced prefix.
-                                    had_nonzero_tail = true;
-                                    break;
-                                }
-                                return Err(invalid("non-contiguous LSN in interior WAL segment"));
-                            }
-                            Some(_) => {}
-                        }
-                        prev_lsn = Some(record.lsn);
-                        highest_lsn = highest_lsn.max(record.lsn);
-                        seg_first_lsn.get_or_insert(record.lsn);
-                        offset += frame_bytes as u64;
-                    }
-                    FrameScan::Corrupt(err) => return Err(err),
-                    FrameScan::ZeroTail => break,
-                    FrameScan::InvalidTail(reason) => {
-                        if !is_last {
-                            return Err(invalid(reason));
-                        }
-                        // Torn un-synced batch at the tail of the active segment.
-                        had_nonzero_tail = true;
-                        break;
-                    }
-                }
-            }
-            drop(reader);
-
-            if !is_last && seg_first_lsn.is_none() {
-                return Err(invalid("empty interior WAL segment"));
-            }
-
-            if let Some(first) = seg_first_lsn {
-                segment_first_lsns.insert(seq, first);
-            }
-
-            if is_last {
-                // Repair any torn bytes beyond `offset` and keep this segment open
-                // for subsequent appends if space remains.
-                let file = OpenOptions::new().read(true).write(true).open(&path)?;
-                if offset < file_len && had_nonzero_tail {
-                    file.set_len(offset)?;
-                    if config.pre_allocate && config.segment_bytes > offset {
-                        file.set_len(config.segment_bytes)?;
-                    }
-                    file.sync_all()?;
-                }
-                let allocated_len = file.metadata()?.len();
-                active = Some(ActiveSegment {
-                    seq,
-                    file,
-                    write_offset: offset,
-                    allocated_len,
-                });
-            }
-            if offset > SEGMENT_HEADER_BYTES as u64 {
-                segments_to_replay.push(ValidatedSegment {
-                    path,
-                    valid_end: offset,
-                });
-            }
-        }
-
-        if cut_lsn > 0 && prev_lsn.unwrap_or(0) < cut_lsn {
-            return Err(invalid(
-                "retained WAL segments truncated below manifest checkpoint cut_lsn",
-            ));
-        }
-
-        let stripes = (0..STRIPE_COUNT)
-            .map(|_| Mutex::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        let engine = Self {
-            stripes,
+    fn from_recovery(io: WriterIo, durable_lsn: u64) -> Self {
+        Self {
+            stripes: (0..STRIPE_COUNT).map(|_| Mutex::new(0)).collect(),
             poisoned: AtomicBool::new(false),
             batch: Mutex::new(BatchState {
-                next_lsn: highest_lsn + 1,
+                next_lsn: durable_lsn + 1,
                 pending_buf: Vec::with_capacity(64 * 1024),
                 spare_buf: Vec::with_capacity(64 * 1024),
                 pending_first_lsn: 0,
-                pending_max_lsn: highest_lsn,
+                pending_max_lsn: durable_lsn,
                 flushing: false,
-                durable_lsn: highest_lsn,
+                durable_lsn,
                 fatal_err: None,
             }),
             cv: Condvar::new(),
-            io: Mutex::new(WriterIo {
-                dir,
-                segment_bytes: config.segment_bytes,
-                pre_allocate: config.pre_allocate,
-                active,
-                next_segment_seq,
-                segment_first_lsns,
-                manifest,
-            }),
-        };
-
-        Ok(WalOpenState {
-            engine,
-            manifest_checkpoint: manifest.checkpoint,
-            segments_to_replay,
-        })
+            io: Mutex::new(io),
+        }
     }
 
     #[inline(always)]
@@ -997,11 +721,31 @@ fn latch_fatal(state: &mut BatchState, poisoned: &AtomicBool, cv: &Condvar, kind
 
 #[cfg(test)]
 mod tests {
+    use super::recovery::WalReplayOutcome;
     use super::*;
     use crate::types::guid::Guid;
+    use crate::wal::WalConfig;
     use std::sync::Arc;
 
     fn noop_enc(_: &mut Vec<u8>) {}
+
+    fn scan(dir: PathBuf, config: &WalConfig) -> io::Result<WalScan> {
+        let state = WalOpenState::open(dir, config)?;
+        let checkpoint = state.manifest_checkpoint();
+        state.scan(checkpoint.is_some())
+    }
+
+    fn open(dir: PathBuf, config: &WalConfig) -> io::Result<WalEngine> {
+        let state = WalOpenState::open(dir, config)?;
+        let checkpoint = state.manifest_checkpoint();
+        let scan = state.scan(checkpoint.is_some())?;
+        scan.replay(
+            checkpoint.map(|c| c.committed_version),
+            checkpoint.map_or(0, |c| c.cut_lsn),
+            &mut |_, _| Ok(()),
+        )?;
+        scan.finish(checkpoint)
+    }
 
     #[test]
     fn group_commit_rotation_torn_tail_repair_and_checkpoint_pruning() {
@@ -1009,7 +753,7 @@ mod tests {
         let cfg = WalConfig {
             dir: Some(dir.clone()),
             segment_bytes: 64 * 1024,
-            pre_allocate: true,
+            ..WalConfig::default()
         };
         assert!(
             WalConfig {
@@ -1028,13 +772,14 @@ mod tests {
             .is_err()
         );
 
-        let mut opened = WalEngine::open(dir.clone(), &cfg).unwrap();
-        assert_eq!(opened.manifest_checkpoint, None);
+        let state = WalOpenState::open(dir.clone(), &cfg).unwrap();
+        assert_eq!(state.manifest_checkpoint(), None);
+        let opened = state.scan(false).unwrap();
         assert_eq!(
-            opened.replay(None, 0, &mut |_| Ok(())).unwrap(),
+            opened.replay(None, 0, &mut |_, _| Ok(())).unwrap(),
             WalReplayOutcome::default()
         );
-        let engine = Arc::new(opened.engine);
+        let engine = Arc::new(opened.finish(None).unwrap());
 
         // Concurrent multi-threaded group commit spanning multiple 64 KiB segments.
         std::thread::scope(|scope| {
@@ -1079,10 +824,11 @@ mod tests {
             fs::write(last_path, raw).unwrap();
         }
 
-        let mut reopened = WalEngine::open(dir.clone(), &cfg).unwrap();
+        let reopened = scan(dir.clone(), &cfg).unwrap();
         let mut count = 0u64;
         let replayed = reopened
-            .replay(None, 0, &mut |_rec| {
+            .replay(None, 0, &mut |_, replay| {
+                assert!(replay);
                 count += 1;
                 Ok(())
             })
@@ -1090,11 +836,12 @@ mod tests {
         assert_eq!(replayed.replayed_records, 320);
         assert_eq!(replayed.min_next_version, Some(1));
         assert_eq!(count, 320);
-        assert_eq!(reopened.engine.durable_lsn(), 320);
+        let reopened = reopened.finish(None).unwrap();
+        assert_eq!(reopened.durable_lsn(), 320);
 
         // Commit a checkpoint at LSN 280 (version 1) and verify older segments are pruned
         // while post-cut records (version 2) survive.
-        let lsn_v2 = reopened.engine.enqueue_record(
+        let lsn_v2 = reopened.enqueue_record(
             2,
             WalOpKind::Delete {
                 force_tombstone: true,
@@ -1102,10 +849,9 @@ mod tests {
             &mut |b| b.extend_from_slice(&7u64.to_le_bytes()),
             &mut noop_enc,
         );
-        reopened.engine.wait_durable(lsn_v2).unwrap();
+        reopened.wait_durable(lsn_v2).unwrap();
         let tok = Guid::new();
         reopened
-            .engine
             .commit_checkpoint(WalCheckpointRef {
                 index_token: tok,
                 log_token: tok,
@@ -1116,13 +862,16 @@ mod tests {
         assert!(list_wal_segments(&dir).unwrap().len() < segs.len());
         drop(reopened);
 
-        let mut after_ckpt = WalEngine::open(dir.clone(), &cfg).unwrap();
-        assert_eq!(after_ckpt.manifest_checkpoint.unwrap().index_token, tok);
+        let state = WalOpenState::open(dir.clone(), &cfg).unwrap();
+        assert_eq!(state.manifest_checkpoint().unwrap().index_token, tok);
+        let after_ckpt = state.scan(true).unwrap();
         // Only the version-2 delete record (`lsn == 321`) should replay past `committed_version = 1`.
         let mut seen = Vec::new();
         let n = after_ckpt
-            .replay(Some(1), 0, &mut |rec| {
-                seen.push((rec.lsn, rec.op_version, rec.kind));
+            .replay(Some(1), 0, &mut |rec, replay| {
+                if replay {
+                    seen.push((rec.lsn, rec.op_version, rec.kind));
+                }
                 Ok(())
             })
             .unwrap();
@@ -1142,7 +891,13 @@ mod tests {
         // Simulate crash mid-segment-rotation: trailing empty/zero next segment file is cleaned up.
         let orphan_seg = dir.join(segment_file_name(999));
         fs::write(&orphan_seg, [0u8; SEGMENT_HEADER_BYTES]).unwrap();
-        let reopened_after_rot = WalEngine::open(dir.clone(), &cfg).unwrap();
+        let state = WalOpenState::open(dir.clone(), &cfg).unwrap();
+        let checkpoint = state.manifest_checkpoint();
+        let scanned = state.scan(true).unwrap();
+        assert!(orphan_seg.exists());
+        scanned.replay(Some(1), 280, &mut |_, _| Ok(())).unwrap();
+        assert!(orphan_seg.exists());
+        let reopened_after_rot = scanned.finish(checkpoint).unwrap();
         assert!(!orphan_seg.exists());
         drop(reopened_after_rot);
 
@@ -1246,15 +1001,15 @@ mod tests {
         // Segment header negative paths
         assert!(matches!(
             decode_segment_header(&[]),
-            SegmentHeaderDecode::UnwrittenZero
+            SegmentHeaderDecode::Damaged(_)
         ));
         assert!(matches!(
             decode_segment_header(&[0u8; 32]),
-            SegmentHeaderDecode::UnwrittenZero
+            SegmentHeaderDecode::Damaged(_)
         ));
         assert!(matches!(
             decode_segment_header(&[1u8; 10]),
-            SegmentHeaderDecode::Corrupt(_)
+            SegmentHeaderDecode::Damaged(_)
         ));
         let mut hdr = encode_segment_header(7);
         assert!(matches!(
@@ -1264,7 +1019,7 @@ mod tests {
         hdr[0] ^= 1;
         assert!(matches!(
             decode_segment_header(&hdr),
-            SegmentHeaderDecode::Corrupt(_)
+            SegmentHeaderDecode::Damaged(_)
         ));
 
         // Valid checksum over wrong magic and wrong format/reserved
@@ -1387,25 +1142,25 @@ mod tests {
             dir: Some(dir.clone()),
             segment_bytes: 64 * 1024,
             pre_allocate: false,
+            ..WalConfig::default()
         };
         {
-            let opened = WalEngine::open(dir.clone(), &cfg).unwrap();
+            let opened = open(dir.clone(), &cfg).unwrap();
             // Subdirectories and unrelated files in `wal_dir` must be ignored.
             fs::create_dir_all(dir.join("ignore-subdir")).unwrap();
             fs::write(dir.join("notes.txt"), b"ignore").unwrap();
 
             for i in 0..90u64 {
-                let lsn = opened.engine.enqueue_record(
+                let lsn = opened.enqueue_record(
                     1,
                     WalOpKind::Upsert,
                     &mut |b| b.extend_from_slice(&i.to_le_bytes()),
                     &mut |b| b.extend_from_slice(&[0x5A; 1024]),
                 );
-                opened.engine.wait_durable(lsn).unwrap();
+                opened.wait_durable(lsn).unwrap();
             }
             let tok = Guid::new();
             opened
-                .engine
                 .commit_checkpoint(WalCheckpointRef {
                     index_token: tok,
                     log_token: tok,
@@ -1418,18 +1173,18 @@ mod tests {
         let stale_seg0 = dir.join(segment_file_name(0));
         fs::write(&stale_seg0, encode_segment_header(0)).unwrap();
         {
-            let reopened = WalEngine::open(dir.clone(), &cfg).unwrap();
+            let reopened = open(dir.clone(), &cfg).unwrap();
             assert!(!stale_seg0.exists());
-            let lsn = reopened.engine.enqueue_record(
+            let lsn = reopened.enqueue_record(
                 2,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&999u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&[0x7B; 60 * 1024]),
             );
-            reopened.engine.wait_durable(lsn).unwrap();
+            reopened.wait_durable(lsn).unwrap();
         }
 
-        // Non-contiguous LSN on the LAST segment is repaired as an un-synced stale sector.
+        // A checksummed LSN gap requires explicit salvage even in the last segment.
         let segs = list_wal_segments(&dir).unwrap();
         assert!(segs.len() >= 2);
         {
@@ -1444,43 +1199,52 @@ mod tests {
                 &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
             );
             fs::write(last_path, raw).unwrap();
-            let mut ok_open = WalEngine::open(dir.clone(), &cfg).unwrap();
+            assert!(open(dir.clone(), &cfg).is_err());
+            let salvage = WalConfig {
+                recovery_mode: crate::wal::WalRecoveryMode::PointInTime,
+                ..cfg.clone()
+            };
+            let state = WalOpenState::open(dir.clone(), &salvage).unwrap();
+            let checkpoint = state.manifest_checkpoint();
+            let ok_open = state.scan(true).unwrap();
+            assert_eq!(ok_open.truncated_from_lsn, Some(92));
             assert_eq!(
                 ok_open
-                    .replay(Some(1), 0, &mut |_| Ok(()))
+                    .replay(Some(1), 0, &mut |_, _| Ok(()))
                     .unwrap()
                     .replayed_records,
                 1
             );
+            ok_open.finish(checkpoint).unwrap();
         }
 
         // Corrupt interior segment frame, zero/corrupt interior header, and non-contiguous
-        // interior LSN must all fail `WalEngine::open` rather than silently truncating!
+        // interior LSN must all fail `open` rather than silently truncating!
         {
             let first_path = &segs[0].1;
             let orig = fs::read(first_path).unwrap();
             let mut corrupted = orig.clone();
             corrupted[SEGMENT_HEADER_BYTES + 4] ^= 0xFF;
             fs::write(first_path, &corrupted).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
 
             // Sequence mismatch in interior segment header must fail.
             let mut bad_seq = orig.clone();
             bad_seq[0..SEGMENT_HEADER_BYTES].copy_from_slice(&encode_segment_header(777));
             fs::write(first_path, &bad_seq).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
 
             // Uninitialized zero header in interior segment must fail.
             let mut zero_hdr = orig.clone();
             zero_hdr[0..SEGMENT_HEADER_BYTES].fill(0);
             fs::write(first_path, &zero_hdr).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
 
             // Corrupt checksum in interior segment header must fail.
             let mut bad_hdr_crc = orig.clone();
             bad_hdr_crc[0] ^= 0x55;
             fs::write(first_path, &bad_hdr_crc).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
 
             // Non-contiguous LSN inside an interior segment must fail.
             let mut gap_lsn_seg = encode_segment_header(segs[0].0).to_vec();
@@ -1501,7 +1265,7 @@ mod tests {
                 &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
             );
             fs::write(first_path, &gap_lsn_seg).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
 
             fs::write(first_path, orig).unwrap();
         }
@@ -1510,7 +1274,7 @@ mod tests {
         {
             let gap_seg = dir.join(segment_file_name(segs.last().unwrap().0 + 5));
             fs::write(&gap_seg, encode_segment_header(segs.last().unwrap().0 + 5)).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
             fs::remove_file(&gap_seg).unwrap();
         }
 
@@ -1520,27 +1284,26 @@ mod tests {
             let mut zero_hdr_nonzero_body = vec![0u8; SEGMENT_HEADER_BYTES];
             zero_hdr_nonzero_body.extend_from_slice(&[0xAA; 16]);
             fs::write(&bad_tail, &zero_hdr_nonzero_body).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
 
             let mut corrupt_hdr_nonzero_body = vec![0xBB; SEGMENT_HEADER_BYTES + 16];
             corrupt_hdr_nonzero_body[0] = 0xCC;
             fs::write(&bad_tail, &corrupt_hdr_nonzero_body).unwrap();
-            assert!(WalEngine::open(dir.clone(), &cfg).is_err());
+            assert!(open(dir.clone(), &cfg).is_err());
             fs::remove_file(&bad_tail).unwrap();
         }
 
         // Already-unlinked obsolete segment during `commit_checkpoint` and deterministic
         // rotation I/O failure propagation in `wait_durable` (including `failed_lsn` fast-fail).
         {
-            let opened = WalEngine::open(dir.clone(), &cfg).unwrap();
+            let opened = open(dir.clone(), &cfg).unwrap();
             // Empty batch no-op check
             assert!(
                 opened
-                    .engine
                     .io
                     .lock()
                     .unwrap()
-                    .write_and_sync_batch(&[], 0, &opened.engine.poisoned)
+                    .write_and_sync_batch(&[], 0, &opened.poisoned)
                     .is_ok()
             );
 
@@ -1548,42 +1311,38 @@ mod tests {
             fs::remove_file(&cur_segs[0].1).unwrap();
             let tok = Guid::new();
             opened
-                .engine
                 .commit_checkpoint(WalCheckpointRef {
                     index_token: tok,
                     log_token: tok,
                     committed_version: 3,
-                    cut_lsn: opened.engine.durable_lsn(),
+                    cut_lsn: opened.durable_lsn(),
                 })
                 .unwrap();
 
             // Block the next segment rotation by pre-creating its target filename as a directory.
-            let durable_before = opened.engine.durable_lsn();
-            let next_seq = opened.engine.io.lock().unwrap().next_segment_seq;
+            let durable_before = opened.durable_lsn();
+            let next_seq = opened.io.lock().unwrap().next_segment_seq;
             let blocker = dir.join(segment_file_name(next_seq));
             fs::create_dir_all(&blocker).unwrap();
-            let failing_lsn = opened.engine.enqueue_record(
+            let failing_lsn = opened.enqueue_record(
                 4,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&42u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&[0xEE; 64 * 1024]),
             );
-            assert!(opened.engine.wait_durable(failing_lsn).is_err());
+            assert!(opened.wait_durable(failing_lsn).is_err());
             // Subsequent wait for the already-failed LSN returns immediately via latched `fatal_err`.
-            assert!(opened.engine.wait_durable(failing_lsn).is_err());
+            assert!(opened.wait_durable(failing_lsn).is_err());
             // Remove the blocker (simulating transient I/O recovery): higher LSNs MUST STILL
             // fail rather than committing across an LSN gap on disk!
             fs::remove_dir(&blocker).unwrap();
             let later_lsn =
-                opened
-                    .engine
-                    .enqueue_record(4, WalOpKind::Upsert, &mut noop_enc, &mut noop_enc);
+                opened.enqueue_record(4, WalOpKind::Upsert, &mut noop_enc, &mut noop_enc);
             assert!(later_lsn > failing_lsn);
-            assert!(opened.engine.wait_durable(later_lsn).is_err());
-            assert_eq!(opened.engine.durable_lsn(), durable_before);
+            assert!(opened.wait_durable(later_lsn).is_err());
+            assert_eq!(opened.durable_lsn(), durable_before);
             assert!(
                 opened
-                    .engine
                     .commit_checkpoint(WalCheckpointRef {
                         index_token: Guid::new(),
                         log_token: Guid::new(),
@@ -1593,12 +1352,12 @@ mod tests {
                     .is_err()
             );
             // Already-durable LSNs prior to the failure still observe `Ok(())`.
-            assert!(opened.engine.wait_durable(durable_before).is_ok());
+            assert!(opened.wait_durable(durable_before).is_ok());
             drop(opened);
 
             // Reopening after the failed batch recovers cleanly up to `durable_before` with no gap.
-            let reopened = WalEngine::open(dir.clone(), &cfg).unwrap();
-            assert_eq!(reopened.engine.durable_lsn(), durable_before);
+            let reopened = open(dir.clone(), &cfg).unwrap();
+            assert_eq!(reopened.durable_lsn(), durable_before);
         }
 
         // Durable creation of multi-level nested WAL directories + streaming tail edge cases
@@ -1609,15 +1368,16 @@ mod tests {
                 dir: Some(nested.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             };
-            let opened = WalEngine::open(nested.clone(), &nested_cfg).unwrap();
-            let lsn = opened.engine.enqueue_record(
+            let opened = open(nested.clone(), &nested_cfg).unwrap();
+            let lsn = opened.enqueue_record(
                 1,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&9u64.to_le_bytes()),
             );
-            opened.engine.wait_durable(lsn).unwrap();
+            opened.wait_durable(lsn).unwrap();
             drop(opened);
 
             // File path colliding with a WAL directory must fail `create_dir_all_durable`
@@ -1645,14 +1405,15 @@ mod tests {
                 let mut mutated = valid_bytes.clone();
                 mutated.extend_from_slice(&suffix);
                 fs::write(&seg_path, &mutated).unwrap();
-                let mut reopened = WalEngine::open(nested.clone(), &nested_cfg).unwrap();
+                let reopened = scan(nested.clone(), &nested_cfg).unwrap();
                 assert_eq!(
                     reopened
-                        .replay(None, 0, &mut |_| Ok(()))
+                        .replay(None, 0, &mut |_, _| Ok(()))
                         .unwrap()
                         .replayed_records,
                     1
                 );
+                reopened.finish(None).unwrap();
             }
         }
 
@@ -1663,22 +1424,23 @@ mod tests {
                 dir: Some(prefix_dir.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             };
-            let opened = WalEngine::open(prefix_dir.clone(), &prefix_cfg).unwrap();
+            let opened = open(prefix_dir.clone(), &prefix_cfg).unwrap();
             for i in 0..90u64 {
-                let lsn = opened.engine.enqueue_record(
+                let lsn = opened.enqueue_record(
                     1,
                     WalOpKind::Upsert,
                     &mut |b| b.extend_from_slice(&i.to_le_bytes()),
                     &mut |b| b.extend_from_slice(&[0x33; 1024]),
                 );
-                opened.engine.wait_durable(lsn).unwrap();
+                opened.wait_durable(lsn).unwrap();
             }
             drop(opened);
             let segs = list_wal_segments(&prefix_dir).unwrap();
             assert!(segs.len() >= 2 && segs[0].0 == 0);
             fs::remove_file(&segs[0].1).unwrap();
-            assert!(WalEngine::open(prefix_dir, &prefix_cfg).is_err());
+            assert!(open(prefix_dir, &prefix_cfg).is_err());
         }
 
         // Panicking encoder during `enqueue_record` must latch `fatal_err`, discard partial
@@ -1689,18 +1451,19 @@ mod tests {
                 dir: Some(panic_dir.clone()),
                 segment_bytes: 64 * 1024,
                 pre_allocate: false,
+                ..WalConfig::default()
             };
-            let opened = WalEngine::open(panic_dir.clone(), &panic_cfg).unwrap();
-            let lsn1 = opened.engine.enqueue_record(
+            let opened = open(panic_dir.clone(), &panic_cfg).unwrap();
+            let lsn1 = opened.enqueue_record(
                 1,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&10u64.to_le_bytes()),
             );
-            opened.engine.wait_durable(lsn1).unwrap();
+            opened.wait_durable(lsn1).unwrap();
 
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                opened.engine.enqueue_record(
+                opened.enqueue_record(
                     1,
                     WalOpKind::Upsert,
                     &mut |b| {
@@ -1712,19 +1475,16 @@ mod tests {
             }));
             assert!(panicked.is_err());
 
-            let lsn3 =
-                opened
-                    .engine
-                    .enqueue_record(1, WalOpKind::Upsert, &mut noop_enc, &mut noop_enc);
-            assert!(opened.engine.wait_durable(lsn3).is_err());
-            assert_eq!(opened.engine.durable_lsn(), lsn1);
+            let lsn3 = opened.enqueue_record(1, WalOpKind::Upsert, &mut noop_enc, &mut noop_enc);
+            assert!(opened.wait_durable(lsn3).is_err());
+            assert_eq!(opened.durable_lsn(), lsn1);
             drop(opened);
 
-            let mut reopened = WalEngine::open(panic_dir, &panic_cfg).unwrap();
-            assert_eq!(reopened.engine.durable_lsn(), lsn1);
+            let reopened = scan(panic_dir, &panic_cfg).unwrap();
+            assert_eq!(reopened.durable_lsn, lsn1);
             assert_eq!(
                 reopened
-                    .replay(None, 0, &mut |_| Ok(()))
+                    .replay(None, 0, &mut |_, _| Ok(()))
                     .unwrap()
                     .replayed_records,
                 1
@@ -1766,16 +1526,16 @@ mod tests {
             let ro_cfg = WalConfig {
                 dir: Some(ro_dir.clone()),
                 segment_bytes: 64 * 1024,
-                pre_allocate: true,
+                ..WalConfig::default()
             };
-            let opened = WalEngine::open(ro_dir.clone(), &ro_cfg).unwrap();
-            let lsn1 = opened.engine.enqueue_record(
+            let opened = open(ro_dir.clone(), &ro_cfg).unwrap();
+            let lsn1 = opened.enqueue_record(
                 1,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
             );
-            opened.engine.wait_durable(lsn1).unwrap();
+            opened.wait_durable(lsn1).unwrap();
             let seg_path = list_wal_segments(&ro_dir).unwrap()[0].1.clone();
             {
                 let mut reader = BufReader::new(File::open(&seg_path).unwrap());
@@ -1786,34 +1546,34 @@ mod tests {
                 ));
             }
             {
-                let mut io_guard = opened.engine.io.lock().unwrap();
+                let mut io_guard = opened.io.lock().unwrap();
                 io_guard.active.as_mut().unwrap().file = File::open(&seg_path).unwrap();
             }
-            let lsn2 = opened.engine.enqueue_record(
+            let lsn2 = opened.enqueue_record(
                 1,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&3u64.to_le_bytes()),
             );
-            assert!(opened.engine.wait_durable(lsn2).is_err());
+            assert!(opened.wait_durable(lsn2).is_err());
 
             // Empty segment (header only, `valid_end == SEGMENT_HEADER_BYTES`) is skipped on replay.
             let empty_dir = dir.join("empty-seg-replay");
             fs::create_dir_all(&empty_dir).unwrap();
             let empty_seg = empty_dir.join(segment_file_name(0));
             fs::write(&empty_seg, encode_segment_header(0)).unwrap();
-            let mut empty_open = WalEngine::open(
+            let empty_open = scan(
                 empty_dir,
                 &WalConfig {
-                    dir: None,
                     segment_bytes: 64 * 1024,
                     pre_allocate: false,
+                    ..WalConfig::default()
                 },
             )
             .unwrap();
             assert_eq!(
                 empty_open
-                    .replay(None, 0, &mut |_| Ok(()))
+                    .replay(None, 0, &mut |_, _| Ok(()))
                     .unwrap()
                     .replayed_records,
                 0
@@ -1825,22 +1585,21 @@ mod tests {
             let guard_cfg = WalConfig {
                 dir: Some(guard_dir.clone()),
                 segment_bytes: 64 * 1024,
-                pre_allocate: true,
+                ..WalConfig::default()
             };
             {
-                let g_open = WalEngine::open(guard_dir.clone(), &guard_cfg).unwrap();
+                let g_open = open(guard_dir.clone(), &guard_cfg).unwrap();
                 for i in 0..80u64 {
-                    let lsn = g_open.engine.enqueue_record(
+                    let lsn = g_open.enqueue_record(
                         1,
                         WalOpKind::Upsert,
                         &mut |b| b.extend_from_slice(&i.to_le_bytes()),
                         &mut |b| b.extend_from_slice(&[0x44; 1024]),
                     );
-                    g_open.engine.wait_durable(lsn).unwrap();
+                    g_open.wait_durable(lsn).unwrap();
                 }
                 let tok = Guid::new();
                 g_open
-                    .engine
                     .commit_checkpoint(WalCheckpointRef {
                         index_token: tok,
                         log_token: tok,
@@ -1857,11 +1616,11 @@ mod tests {
 
             // 1) Zeroed anchor segment must NOT be popped as a mid-rotation spare.
             fs::write(&anchor_path, vec![0u8; 64 * 1024]).unwrap();
-            assert!(WalEngine::open(guard_dir.clone(), &guard_cfg).is_err());
+            assert!(open(guard_dir.clone(), &guard_cfg).is_err());
 
             // 2) All retained segments missing while manifest requires `cut_lsn = 80` must fail.
             fs::remove_file(&anchor_path).unwrap();
-            assert!(WalEngine::open(guard_dir.clone(), &guard_cfg).is_err());
+            assert!(open(guard_dir.clone(), &guard_cfg).is_err());
 
             // 3) Leading LSN gap (`lsn = 95 > cut_lsn + 1 = 81`) must fail.
             let mut gap_head = encode_segment_header(anchor_seq).to_vec();
@@ -1874,7 +1633,7 @@ mod tests {
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
             );
             fs::write(&anchor_path, &gap_head).unwrap();
-            assert!(WalEngine::open(guard_dir.clone(), &guard_cfg).is_err());
+            assert!(open(guard_dir.clone(), &guard_cfg).is_err());
 
             // 4) Retained segment truncated below `cut_lsn` (`lsn = 70 < 80`) must fail.
             let mut short_cut = encode_segment_header(anchor_seq).to_vec();
@@ -1887,7 +1646,7 @@ mod tests {
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
             );
             fs::write(&anchor_path, &short_cut).unwrap();
-            assert!(WalEngine::open(guard_dir.clone(), &guard_cfg).is_err());
+            assert!(open(guard_dir.clone(), &guard_cfg).is_err());
 
             // 5) Empty interior segment (`anchor_seq` has header only, followed by `anchor_seq + 1`) must fail.
             fs::write(&anchor_path, encode_segment_header(anchor_seq)).unwrap();
@@ -1902,7 +1661,7 @@ mod tests {
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
             );
             fs::write(&next_path, &seg_next).unwrap();
-            assert!(WalEngine::open(guard_dir.clone(), &guard_cfg).is_err());
+            assert!(open(guard_dir.clone(), &guard_cfg).is_err());
             fs::remove_file(&next_path).unwrap();
 
             // 6) Garbage 24B header claiming 512 MiB payload on a sparse/huge limit rejects at
@@ -1935,28 +1694,28 @@ mod tests {
         // 7) `commit_checkpoint` failure latches fatal poison on the WAL engine.
         {
             let ckpt_err_dir = dir.join("ckpt-err");
-            let opened = WalEngine::open(
+            let opened = open(
                 ckpt_err_dir.clone(),
                 &WalConfig {
                     dir: Some(ckpt_err_dir.clone()),
                     segment_bytes: 64 * 1024,
                     pre_allocate: false,
+                    ..WalConfig::default()
                 },
             )
             .unwrap();
-            let lsn = opened.engine.enqueue_record(
+            let lsn = opened.enqueue_record(
                 1,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&2u64.to_le_bytes()),
             );
-            opened.engine.wait_durable(lsn).unwrap();
+            opened.wait_durable(lsn).unwrap();
             // Obstruct `manifest.tmp` with a directory so `WalManifest::write` fails.
             fs::create_dir_all(ckpt_err_dir.join("manifest.tmp")).unwrap();
             let g = Guid::new();
             assert!(
                 opened
-                    .engine
                     .commit_checkpoint(WalCheckpointRef {
                         index_token: g,
                         log_token: g,
@@ -1965,8 +1724,8 @@ mod tests {
                     })
                     .is_err()
             );
-            assert!(opened.engine.is_poisoned());
-            assert!(opened.engine.check_healthy().is_err());
+            assert!(opened.is_poisoned());
+            assert!(opened.check_healthy().is_err());
         }
 
         // 8) Failed rotated-segment write latches `poisoned` under `self.io` without recording
@@ -1974,22 +1733,23 @@ mod tests {
         //    the `cut_lsn` anchor segment.
         {
             let race_dir = dir.join("rotate-poison-race");
-            let opened = WalEngine::open(
+            let opened = open(
                 race_dir.clone(),
                 &WalConfig {
                     dir: Some(race_dir.clone()),
                     segment_bytes: 64 * 1024,
                     pre_allocate: false,
+                    ..WalConfig::default()
                 },
             )
             .unwrap();
-            let lsn1 = opened.engine.enqueue_record(
+            let lsn1 = opened.enqueue_record(
                 1,
                 WalOpKind::Upsert,
                 &mut |b| b.extend_from_slice(&1u64.to_le_bytes()),
                 &mut |b| b.extend_from_slice(&[0xAB; 40_000]),
             );
-            opened.engine.wait_durable(lsn1).unwrap();
+            opened.wait_durable(lsn1).unwrap();
             // Simulate a failed rotated write directly on `WriterIo` (e.g. obstructed segment 1)
             // and verify `WriterIo::commit_checkpoint` under `self.io` immediately rejects and
             // preserves segment 0 on disk.
@@ -2004,13 +1764,13 @@ mod tests {
                 &mut |b| b.extend_from_slice(&[0xCD; 40_000]),
             );
             {
-                let mut io_guard = opened.engine.io.lock().unwrap();
+                let mut io_guard = opened.io.lock().unwrap();
                 assert!(
                     io_guard
-                        .write_and_sync_batch(&big_frame, lsn1 + 1, &opened.engine.poisoned)
+                        .write_and_sync_batch(&big_frame, lsn1 + 1, &opened.poisoned)
                         .is_err()
                 );
-                assert!(opened.engine.is_poisoned());
+                assert!(opened.is_poisoned());
                 let g = Guid::new();
                 assert!(
                     io_guard
@@ -2021,7 +1781,7 @@ mod tests {
                                 committed_version: 1,
                                 cut_lsn: lsn1,
                             },
-                            &opened.engine.poisoned,
+                            &opened.poisoned,
                         )
                         .is_err()
                 );
