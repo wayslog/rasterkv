@@ -6,6 +6,7 @@
 //! ```
 use crate::codec::{IndexMetadata, LogMetadata};
 use crate::device::segment_cache::{parent_dir, sync_dir};
+use crate::log::{FIRST_VALID_OFFSET, HybridLog};
 use crate::types::address::Address;
 use crate::types::guid::Guid;
 use std::fs;
@@ -255,17 +256,16 @@ impl CheckpointDirs {
 
     /// Reads and validates a specific `(index_token, log_token)` committed pair
     /// on disk, returning `None` if either component was pruned or invalid.
-    pub(crate) fn read_committed_pair(
+    pub(super) fn read_committed_pair(
         &self,
         index_token: Guid,
         log_token: Guid,
+        hlog: &HybridLog,
     ) -> Option<CommittedCheckpointPair> {
         let idx = IndexMetadata::read(&self.index(index_token)).ok()?;
         let log_dir = self.log(log_token);
         let log = LogMetadata::read(&log_dir).ok()?;
-        if idx.version != log.version
-            || idx.log_begin_address > idx.checkpoint_start_address
-            || idx.checkpoint_start_address > log.final_address
+        if !valid_checkpoint_metadata(hlog, &idx, &log)
             || !log.session_serials(&log_dir).all(|res| res.is_ok())
         {
             return None;
@@ -278,6 +278,27 @@ impl CheckpointDirs {
             final_address: log.final_address,
         })
     }
+}
+
+/// Apply the same geometry and version checks to a WAL anchor and to the
+/// pair selected for recovery, even when a newer generation is available.
+pub(super) fn valid_checkpoint_metadata(
+    hlog: &HybridLog,
+    index: &IndexMetadata,
+    log: &LogMetadata,
+) -> bool {
+    let begin = index.log_begin_address;
+    let start = index.checkpoint_start_address;
+    let end = log.final_address;
+    index.version == log.version
+        && (!log.use_snapshot_file
+            || (log.flushed_address <= end && hlog.valid_address(log.flushed_address)))
+        && begin >= Address::new(0, FIRST_VALID_OFFSET)
+        && begin <= start
+        && start <= end
+        && [begin, start, end]
+            .into_iter()
+            .all(|a| hlog.valid_record_boundary(a))
 }
 
 pub(crate) type CheckpointRank = (Address, Address, u32);

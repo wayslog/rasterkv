@@ -140,27 +140,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         let index_meta = IndexMetadata::read(&index_dir).map_err(meta_err)?;
         let log_meta = LogMetadata::read(&log_dir).map_err(meta_err)?;
-        if index_meta.version != log_meta.version {
-            return Err(Status::Corruption);
-        }
-        if log_meta.use_snapshot_file
-            && (log_meta.flushed_address > log_meta.final_address
-                || !self.hlog.valid_address(log_meta.flushed_address))
-        {
+        if !super::checkpoint_dirs::valid_checkpoint_metadata(&self.hlog, &index_meta, &log_meta) {
             return Err(Status::Corruption);
         }
         let begin = index_meta.log_begin_address;
         let start = index_meta.checkpoint_start_address;
         let end = log_meta.final_address;
-        if ![begin, start, end]
-            .into_iter()
-            .all(|address| self.hlog.valid_record_boundary(address))
-            || begin < Address::new(0, FIRST_VALID_OFFSET)
-            || begin > start
-            || start > end
-        {
-            return Err(Status::Corruption);
-        }
         let artifact_err = |err: std::io::Error| match err.kind() {
             std::io::ErrorKind::InvalidData
             | std::io::ErrorKind::UnexpectedEof
