@@ -4,8 +4,8 @@
 use super::WalConfig;
 use super::frame::{
     FrameScan, MIN_RECORD_FRAME_BYTES, RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES,
-    SegmentHeaderDecode, WalOpKind, WalRecordRef, append_record_frame, decode_frame_header,
-    decode_next_frame, decode_segment_header, encode_segment_header,
+    SegmentHeaderDecode, WalBatch, WalOpKind, WalRecordRef, append_record_frame,
+    decode_frame_header, decode_next_frame, decode_segment_header, encode_segment_header,
 };
 use super::manifest::{WalCheckpointRef, WalManifest};
 use crate::codec::wire::invalid;
@@ -461,10 +461,14 @@ impl WalOpenState {
                             continue;
                         }
                         min_next_version = max_cpr_version(min_next_version, record.op_version);
-                        apply(record)?;
-                        replayed += 1;
+                        replayed += record.apply(apply)?;
                     }
-                    FrameScan::ZeroTail | FrameScan::InvalidTail(_) => break,
+                    FrameScan::Corrupt(err) => return Err(err),
+                    FrameScan::ZeroTail | FrameScan::InvalidTail(_) => {
+                        return Err(invalid(
+                            "previously validated WAL frame changed during replay",
+                        ));
+                    }
                 }
             }
         }
@@ -601,6 +605,7 @@ impl WalEngine {
                         seg_first_lsn.get_or_insert(record.lsn);
                         offset += frame_bytes as u64;
                     }
+                    FrameScan::Corrupt(err) => return Err(err),
                     FrameScan::ZeroTail => break,
                     FrameScan::InvalidTail(reason) => {
                         if !is_last {
@@ -709,7 +714,7 @@ impl WalEngine {
 
     #[inline]
     pub(crate) fn lock_stripe(&self, hash: u64) -> MutexGuard<'_, u64> {
-        self.stripes[(hash as usize) & (STRIPE_COUNT - 1)]
+        self.stripes[WalStripeMask::stripe(hash)]
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -887,6 +892,98 @@ impl WalEngine {
             latch_fatal(&mut state, &self.poisoned, &self.cv, err.kind());
         }
         res
+    }
+}
+
+/// Deduplicate all affected stripes without allocating or sorting hashes.
+#[derive(Default)]
+pub(crate) struct WalStripeMask([u64; 4]);
+
+impl WalStripeMask {
+    #[inline]
+    fn stripe(hash: u64) -> usize {
+        hash as usize & (STRIPE_COUNT - 1)
+    }
+
+    pub(crate) fn insert(&mut self, hash: u64) {
+        let bit = Self::stripe(hash);
+        self.0[bit / 64] |= 1 << (bit % 64);
+    }
+
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(word, mut mask)| {
+                std::iter::from_fn(move || {
+                    if mask == 0 {
+                        return None;
+                    }
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    Some(word * 64 + bit)
+                })
+            })
+    }
+}
+
+/// All stripe guards are acquired in numeric order and released as one set.
+pub(crate) struct WalStripes<'a>(Vec<(usize, MutexGuard<'a, u64>)>);
+
+impl WalStripes<'_> {
+    pub(crate) fn sequence(&self, hash: u64) -> u64 {
+        let stripe = WalStripeMask::stripe(hash);
+        let index = self
+            .0
+            .binary_search_by_key(&stripe, |(id, _)| *id)
+            .expect("locked batch stripe");
+        *self.0[index].1
+    }
+
+    pub(crate) fn record_publication(&mut self) {
+        for (_, sequence) in &mut self.0 {
+            **sequence = sequence.wrapping_add(1);
+        }
+    }
+}
+
+impl WalEngine {
+    pub(crate) fn lock_stripes(&self, mask: &WalStripeMask) -> WalStripes<'_> {
+        // Allocate once, before acquiring the first stripe.
+        let count = mask.0.iter().map(|word| word.count_ones() as usize).sum();
+        let mut locked = Vec::with_capacity(count);
+        for stripe in mask.indices() {
+            locked.push((stripe, self.lock_stripe(stripe as u64)));
+        }
+        WalStripes(locked)
+    }
+
+    pub(crate) fn enqueue_batch(&self, version: u32, batch: &WalBatch) -> u64 {
+        assert!(!batch.body().is_empty());
+        self.enqueue_record(version, WalOpKind::Batch, &mut |_| {}, &mut |out| {
+            out.extend_from_slice(batch.body())
+        })
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<u64> {
+        self.check_healthy()?;
+        let lsn = self.assigned_lsn();
+        self.wait_durable(lsn)?;
+        Ok(lsn)
+    }
+}
+
+impl Drop for WalEngine {
+    fn drop(&mut self) {
+        if std::thread::panicking() || self.is_poisoned() {
+            return;
+        }
+        let state = self.batch.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if !state.pending_buf.is_empty() {
+            let last = state.pending_max_lsn;
+            let _ = self.wait_durable(last);
+        }
     }
 }
 

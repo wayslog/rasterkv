@@ -1,13 +1,18 @@
 //! Shared fault injection and gated completion for in-memory F2 tests.
+use super::{F2Config, F2Kv};
+use crate::log::LogConfig;
+use crate::types::{BytesRead, BytesUpsert, SpanByte, SpanByteKey, Status};
 use std::io;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
+type Store = F2Kv<SpanByteKey, SpanByte>;
 type DeferredReadCompletion = Box<dyn FnOnce() + Send>;
 type DeferredReadHook = Box<dyn FnOnce(DeferredReadCompletion) + Send>;
 
 pub(super) struct InMemF2Device {
     data: Mutex<Vec<u8>>,
+    pub(super) reads: AtomicU64,
     pub(super) on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) defer_read: Mutex<Option<DeferredReadHook>>,
     pub(super) fail_reads: std::sync::atomic::AtomicBool,
@@ -20,6 +25,7 @@ impl InMemF2Device {
     pub(super) fn new() -> Self {
         Self {
             data: Mutex::new(Vec::new()),
+            reads: AtomicU64::new(0),
             on_read: Mutex::new(None),
             defer_read: Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
@@ -55,6 +61,7 @@ impl crate::device::Device for InMemF2Device {
     }
 
     fn read_async(&self, offset: u64, len: usize, done: crate::device::ReadCallback) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let on_read = self.on_read.lock().unwrap().take();
         if let Some(action) = on_read {
             action();
@@ -95,4 +102,57 @@ impl crate::device::Device for InMemF2Device {
             Ok(())
         }
     }
+}
+
+pub(super) fn store() -> (Store, Arc<InMemF2Device>, Arc<InMemF2Device>) {
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let config = F2Config {
+        hot_index_buckets: 256,
+        cold_index_buckets: 256,
+        hot_log: log,
+        cold_log: log,
+        cold_index_log: LogConfig {
+            memory_pages: 128,
+            ..log
+        },
+        ..F2Config::new("")
+    };
+    let hot = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let store = Store::open_with_devices(
+        config,
+        hot.clone(),
+        Arc::new(InMemF2Device::new()),
+        data.clone(),
+    )
+    .unwrap();
+    #[cfg(feature = "stats")]
+    store.enable_stats_collection();
+    (store, hot, data)
+}
+
+pub(super) fn fill(store: &Store, start: u64) {
+    let mut s = store.start_session();
+    for i in start..start + 144 {
+        let mut put = BytesUpsert::<SpanByte>::new(i.to_le_bytes(), [i as u8; 256]);
+        assert_eq!(s.upsert(&mut put, i + 1), Status::Ok);
+    }
+}
+
+pub(super) fn gated_read(device: &InMemF2Device) -> mpsc::Receiver<Box<dyn FnOnce() + Send>> {
+    let (send, receive) = mpsc::channel();
+    *device.defer_read.lock().unwrap() =
+        Some(Box::new(move |complete| send.send(complete).unwrap()));
+    receive
+}
+
+pub(super) fn assert_value(store: &Store, key: &[u8], expected: u8) {
+    let mut s = store.start_session();
+    let mut read = BytesRead::new(key);
+    assert_eq!(s.read(&mut read, 1), Status::Ok);
+    assert_eq!(read.bytes().unwrap(), [expected]);
 }

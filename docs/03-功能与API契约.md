@@ -25,7 +25,7 @@ Key、Value、KeyContext、UpsertContext、RmwContext、DeleteContext 均为 **u
 | `RmwContext<K,V>` | `initial_value_size()`、`copy_value_size(&V)`、`rmw_initial(slot)`、`rmw_copy(&V,slot)` | `rmw_atomic(&V) -> bool` |
 | `DeleteContext<K>` | `value_size() -> Option<u32>`；None 使用 V 固定头大小 | 由引擎写墓碑 |
 
-DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变长上下文可返回 Some；Value::initialize_empty 负责写入准确的分配尺寸。所有上下文均继承 KeyContext，并有 `on_complete(Status)`。
+DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变长上下文可返回 Some；Value::initialize_empty 负责写入准确的分配尺寸。所有上下文均继承 KeyContext，并有 `on_complete(Status)`。只有返回 `Status::Pending` 的单键请求在异步完成时才回调此方法。同步请求和批内操作均不会触发它。
 
 `put_atomic` / `rmw_atomic` 返回 false 时追加记录。并发的可变长值应在尺寸不足时用 replaced 位冻结旧值，再允许其他线程复制；仅返回 false 而继续允许原地更新会丢失更新。示例见测试共用的 generation lock。缩短逻辑长度不能缩小记录的分配尺寸。
 
@@ -65,6 +65,32 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 `shift_begin_address` 与恢复共用页几何和 `RECORD_ALIGN` 对齐规则；无效地址返回 false，begin 不变。调用方须传记录边界。
 
 `FasterKv::shift_read_only_to` 在发布边界前检查地址：页内偏移必须小于配置页大小，不带读缓存标记，且不超过当前 tail；无效请求会 panic，日志边界不变。页末地址使用下一页偏移 0 的规范形式；若配合压缩/GC/扫描，应传入记录边界或 `tail_address()`。
+
+### 原子批写
+
+`Session` 和 `F2Session` 都提供 `write(&mut batch, serial)` 与 `write_with_options(&mut batch, serial, options)`，返回 `Result<BatchSubmit, WriteBatchError>`。同一批使用一个会话序列号和一个 CPR 版本。检查点按整批划界，启用 WAL 的写入以一个 LSN、一个校验和保护整批。并发读取遵循 Read Committed，可在发布期间看到部分键已更新，跨键读取没有一致快照保证。设计见 [ADR 0011](adr/0011-atomic-write-batch-and-compound-wal.md)。
+
+`WriteBatch<K = SpanByteKey, V = SpanByte>` 可以跨线程构建和传递，提交与驱动完成仍在会话所属线程进行。`new()` 或 `with_capacity(bytes)` 创建批次，`clear()` 保留可复用的存储。`len()` 统计原始操作条数，`data_size()` 统计字节 arena 内的键和值字节数。`set_save_point()` 保存当前前缀，`rollback_to_save_point()` 回退并弹出最近保存点，`pop_save_point()` 仅弹出保存点。栈为空时两种弹出操作均返回 `NoSavePoint`。
+
+- 字节键和 `SpanByteValue` 值支持 `put`、`delete`、`delete_with_options`、`rmw(key, initial, update)`、`rmw_with_options(key, initial, update, options)`。`AtomicSpanByte` 还支持 `put_with_min_capacity` 和 `rmw_with_min_capacity`。`iterate` 按添加顺序调用 `WriteBatchHandler`，遇到自定义操作调用默认空实现的 `custom_op(op_index)`，遍历期间不会运行 RMW 闭包。
+- 类型化入口为 `upsert_context`、`delete_context`、`delete_context_with_options`、`rmw_context` 和 `rmw_context_with_options`。上下文按值传入，须满足 `Send + Sync + Clone + 'static`。`K` 和 `V` 沿用原有约束，只有打开 WAL 实例时才要求 `WalCodec`。
+- 同键操作依次折叠，后续 Put 或 Delete 会覆盖此前的计算。只有以 RMW 开头的有效操作链需要读取旧值。更新函数须能安全重试。未命中且禁止创建的 RMW 和单层未强制的缺失键 Delete 对批次均无影响。单层未强制的删除遇到磁盘上的候选记录时，可能返回 `Pending`，此时只核对记录头和键。F2 总是写删除墓碑，遮蔽冷层旧值。多键批次全部追加，单键批次可以原地更新。
+- `BatchSubmit::Done(status)` 同步完成。`BatchSubmit::Pending(handle)` 表示会话已独立持有请求，可立即清空或丢弃输入。使用 `complete_pending`、`complete_pending_wait` 或 `complete_pending_future` 驱动进度，再用 `handle.status()` 或 `submission.status()` 查询整批结果。`BatchHandle` 可克隆、跨线程观察。等待器的返回值仅表示进度，交付结果以句柄为准。F2 先并行预取热盘，再并行预取热层缺失键的冷层值，全部就绪才发布。
+
+通过 `WriteOptions::new().with_wal_mode(mode)` 选择互斥的持久性策略。
+
+| `WalWriteMode` | 完成条件 |
+| --- | --- |
+| `StoreDefault` | 启用 WAL 时等待整帧持久化，未启用时由检查点提供恢复边界 |
+| `ForceSync` | 必须启用 WAL 并等待整帧持久化，否则返回 `WalSyncUnavailable` |
+| `Buffered` | 在 WAL 实例上入队后返回，显式调用 `sync_wal()` 确认持久化。刷盘前崩溃可能丢失缓冲内容 |
+| `Disabled` | 跳过本批 WAL 记录。在 WAL 实例上仍检查毒化状态并与并发写入共享分片锁 |
+
+`FasterKv::sync_wal()` 和 `F2Kv::sync_wal()` 返回 `io::Result<u64>`，成功值为本次确保持久化的 LSN，未启用 WAL 时为 `0`。正常关闭时健康的 WAL 会尽力刷盘，需确认写入结果时请显式同步。空批和全无效操作批次在检查强制同步条件及 WAL 健康状态后跳过入队与刷盘。
+
+`RecordTooLarge` 包含从零开始的操作位置、记录长度及页大小。`BatchTooLarge` 包含批次占用及上限，按对齐后的记录与跨页间隙计算，窗口为 `max((memory_pages.saturating_sub(2)) * page_size, page_size)`，复合 WAL 帧体另受 `u32::MAX - 32` 限制。引擎错误由 `Engine(Status)` 携带，`to_status()` 可映射到原有八种状态。持久化失败时，内存可能已有新值，后续写入将被拒绝，应检查 I/O 错误并重新打开实例。
+
+运行 `cargo run --locked --example write_batch` 可验证保存点回退、同键折叠、显式刷盘和重开恢复。
 
 ### F2 热冷分层接口
 

@@ -108,7 +108,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     pub(crate) fn has_retry(&self) -> bool {
-        !self.retry.is_empty() || self.ready_response.is_some()
+        !self.retry.is_empty()
+            || self.ready_response.is_some()
+            || self.batches.iter().any(super::batch::PendingBatch::ready)
     }
 
     pub(crate) fn is_epoch_protected(&self) -> bool {
@@ -153,6 +155,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             return false;
         }
         self.pending.is_empty()
+            && self.batches.is_empty()
             && self.retry.is_empty()
             && self.ready_response.is_none()
             && !self.in_checkpoint()

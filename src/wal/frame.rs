@@ -17,6 +17,7 @@ const FRAME_TAG: u32 = 0x0052_574C; // "RWL"
 pub(crate) enum WalOpKind {
     Upsert,
     Delete { force_tombstone: bool },
+    Batch,
 }
 
 impl WalOpKind {
@@ -30,6 +31,7 @@ impl WalOpKind {
             Self::Delete {
                 force_tombstone: true,
             } => 3,
+            Self::Batch => 4,
         }
     }
 
@@ -43,6 +45,7 @@ impl WalOpKind {
             3 => Some(Self::Delete {
                 force_tombstone: true,
             }),
+            4 => Some(Self::Batch),
             _ => None,
         }
     }
@@ -54,6 +57,119 @@ pub(crate) struct WalRecordRef<'a> {
     pub(crate) kind: WalOpKind,
     pub(crate) key: &'a [u8],
     pub(crate) value: &'a [u8],
+}
+
+/// The complete envelope, including its header and checksum, fits in u32.
+pub(crate) const MAX_BATCH_BODY: u64 = u32::MAX as u64 - MIN_RECORD_FRAME_BYTES as u64;
+const SUB_HEADER: usize = 9;
+
+/// A validated, fully encoded batch body. Key and value bytes remain opaque
+/// to the WAL. The engine assigns one LSN to the whole body at enqueue time.
+#[derive(Default)]
+pub(crate) struct WalBatch {
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+impl WalBatch {
+    pub(crate) fn push(
+        &mut self,
+        kind: WalOpKind,
+        key: impl FnOnce(&mut Vec<u8>),
+        value: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), u64> {
+        debug_assert_ne!(kind, WalOpKind::Batch);
+        if self.count == 0 {
+            self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let start = self.bytes.len();
+        self.bytes.resize(start + SUB_HEADER, 0);
+        key(&mut self.bytes);
+        let split = self.bytes.len();
+        if kind == WalOpKind::Upsert {
+            value(&mut self.bytes);
+        }
+        let size = self.bytes.len();
+        if size as u64 > MAX_BATCH_BODY {
+            return Err(size as u64);
+        }
+        self.count += 1;
+        self.bytes[..4].copy_from_slice(&self.count.to_le_bytes());
+        self.bytes[start] = kind.to_code();
+        self.bytes[start + 1..start + 5]
+            .copy_from_slice(&((split - start - SUB_HEADER) as u32).to_le_bytes());
+        self.bytes[start + 5..start + SUB_HEADER]
+            .copy_from_slice(&((size - split) as u32).to_le_bytes());
+        Ok(())
+    }
+
+    pub(crate) fn body(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Walk an already checksummed body without allocating a list of borrowed
+/// records. Validation runs to completion before any recovery callback.
+fn walk_batch(
+    record: &WalRecordRef<'_>,
+    mut visit: impl FnMut(WalRecordRef<'_>) -> io::Result<()>,
+) -> io::Result<u64> {
+    if !record.key.is_empty() || record.value.len() as u64 > MAX_BATCH_BODY {
+        return Err(invalid("invalid WAL batch envelope"));
+    }
+    let (count, mut body) = record
+        .value
+        .split_first_chunk::<4>()
+        .ok_or_else(|| invalid("missing WAL batch count"))?;
+    let count = u32::from_le_bytes(*count);
+    if count == 0 {
+        return Err(invalid("empty WAL batch"));
+    }
+    for _ in 0..count {
+        let (header, rest) = body
+            .split_first_chunk::<SUB_HEADER>()
+            .ok_or_else(|| invalid("truncated WAL batch sub-record header"))?;
+        let kind = WalOpKind::from_code(header[0])
+            .filter(|k| *k != WalOpKind::Batch)
+            .ok_or_else(|| invalid("invalid WAL batch operation"))?;
+        let key_bytes = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+        let value_bytes = u32::from_le_bytes(header[5..].try_into().unwrap()) as usize;
+        if kind != WalOpKind::Upsert && value_bytes != 0 {
+            return Err(invalid("non-empty WAL batch delete value"));
+        }
+        let (key, rest) = rest
+            .split_at_checked(key_bytes)
+            .ok_or_else(|| invalid("truncated WAL batch key"))?;
+        let (value, rest) = rest
+            .split_at_checked(value_bytes)
+            .ok_or_else(|| invalid("truncated WAL batch value"))?;
+        body = rest;
+        visit(WalRecordRef {
+            lsn: record.lsn,
+            op_version: record.op_version,
+            kind,
+            key,
+            value,
+        })?;
+    }
+    if !body.is_empty() {
+        return Err(invalid("trailing bytes in WAL batch"));
+    }
+    Ok(u64::from(count))
+}
+
+impl WalRecordRef<'_> {
+    pub(super) fn apply(
+        self,
+        apply: &mut dyn FnMut(WalRecordRef<'_>) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        if self.kind == WalOpKind::Batch {
+            walk_batch(&self, apply)
+        } else {
+            apply(self)?;
+            Ok(1)
+        }
+    }
 }
 
 pub(crate) struct ParsedFrameHeader {
@@ -188,6 +304,8 @@ pub(crate) enum FrameScan<'a> {
     /// Incomplete or checksum-mismatched frame (valid as an un-synced torn tail
     /// on the final active segment; fatal corruption in an earlier closed segment).
     InvalidTail(&'static str),
+    /// A valid checksum with an invalid body cannot be a torn suffix.
+    Corrupt(io::Error),
 }
 
 pub(crate) fn decode_next_frame(bytes: &[u8]) -> FrameScan<'_> {
@@ -231,14 +349,20 @@ pub(crate) fn decode_next_frame(bytes: &[u8]) -> FrameScan<'_> {
     }
     let key = &bytes[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + parsed.key_len];
     let value = &bytes[RECORD_HEADER_BYTES + parsed.key_len..parsed.payload_end];
+    let record = WalRecordRef {
+        lsn: parsed.lsn,
+        op_version: parsed.op_version,
+        kind: parsed.kind,
+        key,
+        value,
+    };
+    if record.kind == WalOpKind::Batch
+        && let Err(err) = walk_batch(&record, |_| Ok(()))
+    {
+        return FrameScan::Corrupt(err);
+    }
     FrameScan::Record {
-        record: WalRecordRef {
-            lsn: parsed.lsn,
-            op_version: parsed.op_version,
-            kind: parsed.kind,
-            key,
-            value,
-        },
+        record,
         frame_bytes: parsed.frame_bytes,
     }
 }

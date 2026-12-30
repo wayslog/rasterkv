@@ -1,70 +1,14 @@
 use super::*;
-use crate::log::LogConfig;
-use crate::tier::f2::{F2Config, F2Kv, test_device::InMemF2Device};
-use crate::types::bytes::{BytesDelete, BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey};
-use std::sync::{Arc, mpsc};
+use crate::tier::f2::test_device::{assert_value, fill, gated_read, store};
+use crate::types::bytes::{BytesDelete, BytesRead, BytesRmw, BytesUpsert, SpanByte};
 use std::time::Duration;
 
-type Store = F2Kv<SpanByteKey, SpanByte>;
 const EXISTING: RmwOptions = RmwOptions {
     create_if_not_exists: false,
 };
 
-fn store() -> (Store, Arc<InMemF2Device>, Arc<InMemF2Device>) {
-    let log = LogConfig {
-        page_bits: 12,
-        memory_pages: 4,
-        mutable_fraction: 0.5,
-    };
-    let config = F2Config {
-        hot_index_buckets: 256,
-        cold_index_buckets: 256,
-        hot_log: log,
-        cold_log: log,
-        cold_index_log: LogConfig {
-            memory_pages: 128,
-            ..log
-        },
-        ..F2Config::new("")
-    };
-    let hot = Arc::new(InMemF2Device::new());
-    let data = Arc::new(InMemF2Device::new());
-    let store = Store::open_with_devices(
-        config,
-        hot.clone(),
-        Arc::new(InMemF2Device::new()),
-        data.clone(),
-    )
-    .unwrap();
-    #[cfg(feature = "stats")]
-    store.enable_stats_collection();
-    (store, hot, data)
-}
-
-fn fill(store: &Store, start: u64) {
-    let mut s = store.start_session();
-    for i in start..start + 144 {
-        let mut put = BytesUpsert::<SpanByte>::new(i.to_le_bytes(), [i as u8; 256]);
-        assert_eq!(s.upsert(&mut put, i + 1), Status::Ok);
-    }
-}
-
 fn update(key: impl Into<Vec<u8>>) -> BytesRmw<SpanByte> {
     BytesRmw::<SpanByte>::new(key, [7], |v| vec![v[0].wrapping_add(1)])
-}
-
-fn gated_read(device: &InMemF2Device) -> mpsc::Receiver<Box<dyn FnOnce() + Send>> {
-    let (send, receive) = mpsc::channel();
-    *device.defer_read.lock().unwrap() =
-        Some(Box::new(move |complete| send.send(complete).unwrap()));
-    receive
-}
-
-fn assert_value(store: &Store, key: &[u8], expected: u8) {
-    let mut s = store.start_session();
-    let mut read = BytesRead::new(key);
-    assert_eq!(s.read(&mut read, 1), Status::Ok);
-    assert_eq!(read.bytes().unwrap(), [expected]);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Two-tier hot/cold F2 key-value engine coordinating hot-to-cold migration,
 //! routed cross-tier reads/RMWs, and joint two-phase checkpoints.
 
+mod batch;
 pub(crate) mod checkpoint;
 pub mod compact;
 pub mod config;
@@ -257,6 +258,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     #[inline]
     pub fn wal_durable_lsn(&self) -> Option<u64> {
         self.inner.hot.wal_durable_lsn()
+    }
+
+    /// Flush all frames assigned before this call, including buffered write
+    /// batches. Returns zero when this store has no WAL.
+    pub fn sync_wal(&self) -> std::io::Result<u64> {
+        self.inner.hot.sync_wal()
     }
 
     #[cfg(feature = "stats")]

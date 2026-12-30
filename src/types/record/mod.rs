@@ -351,10 +351,11 @@ impl<K: Key, V: Value> Record<K, V> {
         }
     }
     /// Returns the next required prefix length, validating each available header.
+    /// A presence check stops at the end of the key and never reads the value.
     /// # Safety
     /// `available` initialized bytes exist at the aligned record pointer. Size
     /// methods must inspect only their fixed headers, as required by the traits.
-    pub(crate) unsafe fn required_bytes(
+    pub(crate) unsafe fn required_bytes<const KEY_ONLY: bool>(
         &self,
         available: usize,
         limit: usize,
@@ -374,6 +375,9 @@ impl<K: Key, V: Value> Record<K, V> {
         let value_header = Layout::<K, V>::min_disk_value_size(key_size);
         if value_header > limit {
             return Err(());
+        }
+        if KEY_ONLY {
+            return Ok(Layout::<K, V>::KEY_OFFSET + key_size as usize);
         }
         if available < value_header {
             return Ok(value_header);

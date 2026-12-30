@@ -391,6 +391,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             let cold_pending_before = guard.0.cold().has_pending();
             let cold_done = guard.0.cold_mut().complete_pending(false);
             let ready3 = guard.0.drain_ready();
+            if guard.0.hot().has_pending_batches() {
+                guard.0.resume_batches();
+            }
             guard.0.heavy_enter();
             if guard.0.hot().pending_count() == 0
                 && !guard.0.hot().in_checkpoint()

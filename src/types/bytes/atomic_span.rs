@@ -51,6 +51,30 @@ impl AtomicSpanByte {
     const REPLACED: u64 = 1 << 63;
     const GEN_MASK: u64 = !(Self::LOCKED | Self::REPLACED);
 
+    /// A multi-key append must not race a successful in-place RMW on its
+    /// source. Compare the generation observed before staging, then retire
+    /// that generation using the same bit as a growing single-key write.
+    pub(crate) fn copy_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn retire_for_copy(&self, generation: u64, mutable: bool) -> bool {
+        if generation & Self::LOCKED != 0 {
+            return false;
+        }
+        if !mutable || generation & Self::REPLACED != 0 {
+            return self.copy_generation() == generation;
+        }
+        self.generation
+            .compare_exchange(
+                generation,
+                generation | Self::REPLACED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
     /// Fixed inline payload capacity in bytes.
     #[inline(always)]
     pub const fn capacity(&self) -> usize {
@@ -127,6 +151,20 @@ impl AtomicSpanByte {
     /// live, initialized mutable-region `AtomicSpanByte` allocation with
     /// `SharedReadWrite` provenance over `16 + (*this).capacity` bytes.
     pub unsafe fn try_update_ptr(this: *const Self, bytes: &[u8]) -> bool {
+        // SAFETY: the public API and the checked variant require the same allocation.
+        unsafe { Self::try_update_matching(this, bytes, None) }
+    }
+
+    /// Publish a staged batch result only if its source generation is still
+    /// current. This avoids calling a byte RMW twice on a growing value.
+    ///
+    /// # Safety
+    /// Same requirements as [`Self::try_update_ptr`].
+    pub(in crate::types) unsafe fn try_update_matching(
+        this: *const Self,
+        bytes: &[u8],
+        expected: Option<u64>,
+    ) -> bool {
         // SAFETY: caller guarantees `this` points to a live mutable record.
         let (generation, capacity, length, payload) = unsafe {
             (
@@ -139,6 +177,9 @@ impl AtomicSpanByte {
         let Some(mut guard) = Self::lock(generation) else {
             return false;
         };
+        if expected.is_some_and(|generation| generation != guard.base) {
+            return false;
+        }
         if bytes.len() > capacity {
             guard.replaced = true;
             return false;
@@ -222,7 +263,11 @@ impl AtomicSpanByte {
         }
     }
 
-    pub(super) fn write_into(bytes: &[u8], capacity: usize, mut slot: ValueSlot<'_, Self>) {
+    pub(in crate::types) fn write_into(
+        bytes: &[u8],
+        capacity: usize,
+        mut slot: ValueSlot<'_, Self>,
+    ) {
         assert!(capacity >= bytes.len(), "capacity smaller than value bytes");
         let required = checked_inline_size(Self::HEADER_SIZE, capacity, "AtomicSpanByte size");
         assert_eq!(

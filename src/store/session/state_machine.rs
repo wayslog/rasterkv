@@ -156,13 +156,18 @@ impl<K: Key, V: Value> Session<'_, K, V> {
                 Phase::Prepare if !finished => {
                     if entering {
                         Self::mark_all_pending(store, &mut self.pending);
+                        for batch in &mut self.batches {
+                            batch.mark_old(store);
+                        }
                         store.register_session(self.guid);
                         self.registered_checkpoint = Some((current.generation, current.version));
                     }
                     finish(store);
                 }
                 Phase::WaitPending if !finished => {
-                    if !self.pending.values().any(|e| e.version != current.version) {
+                    if !self.pending.values().any(|e| e.version != current.version)
+                        && !self.batches.iter().any(|b| b.version() != current.version)
+                    {
                         finish(store);
                     }
                 }

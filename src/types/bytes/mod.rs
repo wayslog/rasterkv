@@ -21,4 +21,5 @@ mod span;
 
 pub use atomic_span::AtomicSpanByte;
 pub use contexts::{BytesDelete, BytesRead, BytesRmw, BytesUpsert};
+pub(super) use span::write_span_key;
 pub use span::{SpanByte, SpanByteKey};

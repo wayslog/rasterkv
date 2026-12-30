@@ -18,7 +18,7 @@ pub(super) fn checked_inline_size(header: usize, payload: usize, label: &str) ->
 /// `dst` must be aligned for `SpanByteKey` and writable for `4 + bytes.len()`
 /// non-overlapping bytes.
 #[inline]
-pub(super) unsafe fn write_span_key(bytes: &[u8], dst: *mut SpanByteKey) {
+pub(in crate::types) unsafe fn write_span_key(bytes: &[u8], dst: *mut SpanByteKey) {
     let len = u32::try_from(bytes.len()).expect("SpanByteKey payload exceeds u32::MAX");
     // SAFETY: caller guarantees `dst` is aligned for `SpanByteKey` and writable
     // for `4 + bytes.len()` bytes with no overlap.
@@ -185,7 +185,7 @@ impl SpanByte {
         }
     }
 
-    pub(super) fn write_into(bytes: &[u8], mut slot: ValueSlot<'_, Self>) {
+    pub(in crate::types) fn write_into(bytes: &[u8], mut slot: ValueSlot<'_, Self>) {
         let required = checked_inline_size(Self::HEADER_SIZE, bytes.len(), "SpanByte value size");
         assert_eq!(
             slot.len(),

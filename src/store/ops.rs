@@ -99,7 +99,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Follows `previous` links from `address` while it is in memory.
     #[inline(always)]
-    fn trace_back<C: KeyContext<K>>(
+    pub(super) fn trace_back<C: KeyContext<K>>(
         &self,
         ctx: &C,
         mut address: Address,

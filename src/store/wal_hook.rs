@@ -1,6 +1,9 @@
 //! The WAL boundary owns recovery, publication ordering and checkpoint cuts.
 //! No runtime write path requires a WalCodec bound on the store itself.
 
+mod batch;
+pub(in crate::store) use batch::BatchWalGuard;
+
 use super::checkpoint_dirs::{CheckpointRank, CommittedCheckpointPair};
 use super::state::{Action, Phase, SystemState};
 use super::{FasterKv, FasterKvCore, StoreConfig};
@@ -120,7 +123,7 @@ impl WalSyncTicket {
 
 /// In-place updates can invalidate a staged RMW value without changing
 /// its address. This stamp is local to a running engine and is never logged.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::store) struct WalStripeStamp(u64);
 
 /// The private constructor ties recording a post-image to ownership of its
@@ -206,7 +209,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline]
     pub(in crate::store) fn wal_rmw_stamp(&self, enabled: bool, hash: u64) -> WalStripeStamp {
         if enabled && let Some(wal) = self.active_wal() {
-            WalStripeStamp(*wal.engine.lock_stripe(hash))
+            WalStripeStamp(*wal.engine.lock_stripe(self.stripe_hash(hash)))
         } else {
             WalStripeStamp(0)
         }
@@ -223,7 +226,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         expected: Address,
     ) -> Result<Option<WalStripeGuard<'_, K, V>>, ()> {
         if enabled && let Some(wal) = self.active_wal() {
-            let stripe = WalStripeGuard::lock(wal, hash);
+            let stripe = WalStripeGuard::lock(wal, self.stripe_hash(hash));
             if wal.engine.is_poisoned()
                 || self.skip_read_cache(slot.reload().entry.address()) != expected
             {
@@ -253,7 +256,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let (new_address, refreshed) = allocation;
         if enabled && let Some(wal) = self.active_wal() {
             let hash = hash();
-            let stripe = WalStripeGuard::lock(wal, hash);
+            let stripe = WalStripeGuard::lock(wal, self.stripe_hash(hash));
             if wal.engine.is_poisoned() || !initialize(WalStripeStamp(*stripe.sequence)) {
                 return None;
             }
@@ -518,6 +521,7 @@ where
                 )?;
                 let s = session.get_or_insert_with(|| hot.start_session());
                 match record.kind {
+                    WalOpKind::Batch => unreachable!("WAL replay expands compound frames"),
                     WalOpKind::Upsert => {
                         let mut ctx = WalReplayUpsert::<K, V>::new(record.key, record.value)
                             .ok_or_else(|| invalid("corrupt WAL upsert key/value payload"))?;
@@ -577,6 +581,12 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     #[inline]
     pub fn wal_durable_lsn(&self) -> Option<u64> {
         self.inner.wal.get().map(|w| w.engine.durable_lsn())
+    }
+
+    /// Flush all frames assigned before this call and return their highest
+    /// LSN. Returns zero when WAL is disabled.
+    pub fn sync_wal(&self) -> io::Result<u64> {
+        self.inner.active_wal().map_or(Ok(0), |w| w.engine.sync())
     }
 
     #[inline]
